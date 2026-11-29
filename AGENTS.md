@@ -1,4 +1,4 @@
-<!-- claude-rules:embed:begin (版 60838e6 / embed-both / 選択 autocommit,autopush,toolname。claude-rules/tools/embed-rules.pyが書き込む。中を編集しない — 出典 https://github.com/jeeee-org/claude-rules のrules/common-rules.md) -->
+<!-- claude-rules:embed:begin (版 6ee578d / embed-both / 選択 autocommit,autopush,toolname。claude-rules/tools/embed-rules.pyが書き込む。中を編集しない — 出典 https://github.com/jeeee-org/claude-rules のrules/common-rules.md) -->
 # 共通ルール（全PJ共通の下地）
 
 全PJ共通の下地。このブロックの外に書くPJ固有の指示が優先する。
@@ -72,7 +72,7 @@ PJにも、その上位のディレクトリにも`CLAUDE.md`を作らない（�
 リモート・ブランチ戦略はPJの`AGENTS.md`に従う。**§5.1・§5.2は全PJ必須**。
 
 - **コミットは1作業ごと**（1ドキュメント・1機能・1設定変更など）。まとまりが完了するたび指示を待たずにcommitする。無関係な変更を混ぜない。作業が無ければ不要。
-- **pushは既定で自動**。リモートがあればcommitに続けて**事前承認なし**で`git push`。PJの`AGENTS.md`に「pushはユーザー指示時のみ」とあれば従う。push先は§5.1のとおり既定でmain。
+- **pushは既定で自動**。リモートがあればcommitに続けて**事前承認なし**で`git push`（ツールの既定の「commit・pushは頼まれた時だけ」より優先。作業を終える前に`git status -sb`でaheadが0か確かめる）。PJの`AGENTS.md`に「pushはユーザー指示時のみ」とあれば従う。push先は§5.1のとおり既定でmain。
 - **必ず事前確認**：`--force` / `--force-with-lease`のpush、履歴改変（`reset --hard`、`rebase`後のpush）。
 - `GH007`（メール非公開保護）で弾かれたら`git config user.email <username>@users.noreply.github.com`。
 
