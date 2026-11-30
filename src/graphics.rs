@@ -50,6 +50,8 @@ pub fn init() {
     let mut picker = if query {
         let options = QueryStdioOptions {
             timeout: QUERY_TIMEOUT,
+            // ほどける端末には圧縮して送る（送る量が数十分の1になり、受け取りも速い）
+            kitty_compression: true,
             ..QueryStdioOptions::default()
         };
         Picker::from_query_stdio_with_options(options).unwrap_or_else(|_| Picker::halfblocks())
