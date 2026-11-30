@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use image::DynamicImage;
@@ -98,6 +101,18 @@ pub struct Visual {
     kind: Kind,
     /// 描いたページ（ページ番号・欄の大きさ・描いたもの）。新しいものほど後ろ
     cache: Vec<(usize, Size, Protocol)>,
+    /// 裏で先に描いているページ
+    ahead: Option<Ahead>,
+}
+
+/// 裏で先に描いているPDFのページ。捨てると、描きかけの1枚の後は描かない。
+struct Ahead {
+    area: Size,
+    /// まだ届いていないページ（描く順）
+    pages: Vec<usize>,
+    result: Receiver<Result<Protocol>>,
+    /// 送ると待ちを切り上げてすぐ描き始める。捨てると止まる
+    go: Sender<()>,
 }
 
 enum Kind {
@@ -121,6 +136,7 @@ impl Visual {
             path: path.to_path_buf(),
             kind,
             cache: Vec::new(),
+            ahead: None,
         })
     }
 
@@ -144,13 +160,112 @@ impl Visual {
         }
     }
 
-    /// そのページをその大きさで描いたものを覚えているか。
-    pub fn is_cached(&self, page: usize, area: Size) -> bool {
+    /// `pages`のうち、まだ描いていないものを順に裏で描いておく（PDFだけ。無いページは飛ばす）。
+    /// `delay`だけ待ってから始める。前に頼んだものは、次に描く1枚が同じなら続け、違えばやめる。
+    pub fn draw_ahead(&mut self, pages: &[usize], area: Size, delay: Duration) {
+        self.collect();
+        let Kind::Pdf(sizes) = &self.kind else {
+            return;
+        };
+        let wanted: Vec<(usize, (f64, f64))> = pages
+            .iter()
+            .filter(|&&p| !self.is_cached(p, area))
+            .filter_map(|&p| sizes.get(p).map(|&s| (p, s)))
+            .collect();
+        let Some(&(first, _)) = wanted.first() else {
+            return;
+        };
+        if let Some(a) = &self.ahead
+            && a.area == area
+            && a.pages.first() == Some(&first)
+        {
+            return;
+        }
+        let (go, gate) = mpsc::channel();
+        let (tx, result) = mpsc::channel();
+        self.ahead = Some(Ahead {
+            area,
+            pages: wanted.iter().map(|&(p, _)| p).collect(),
+            result,
+            go,
+        });
+        let path = self.path.clone();
+        thread::spawn(move || {
+            if gate.recv_timeout(delay) == Err(RecvTimeoutError::Disconnected) {
+                return;
+            }
+            for (page, size) in wanted {
+                if gate.try_recv() == Err(TryRecvError::Disconnected)
+                    || tx.send(make_pdf_page(&path, page, size, area)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// 裏で描けたものを受け取る。
+    fn collect(&mut self) {
+        while let Some(a) = &self.ahead {
+            match a.result.try_recv() {
+                Ok(done) => self.receive(done),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.ahead = None,
+            }
+        }
+    }
+
+    /// 裏で描いた1枚を覚える。失敗したものは捨てる（出す時に描き直して理由を出す）。
+    fn receive(&mut self, done: Result<Protocol>) {
+        let Some(a) = &mut self.ahead else {
+            return;
+        };
+        let (page, area) = (a.pages.remove(0), a.area);
+        if a.pages.is_empty() {
+            self.ahead = None;
+        }
+        if let Ok(protocol) = done {
+            self.remember(page, area, protocol);
+        }
+    }
+
+    /// 今まさに裏で描いているページなら、描き終わるのを待って受け取る。
+    fn wait_ahead(&mut self, page: usize, area: Size) {
+        let Some(a) = &self.ahead else {
+            return;
+        };
+        if a.area != area || a.pages.first() != Some(&page) {
+            return;
+        }
+        let _ = a.go.send(());
+        match a.result.recv() {
+            Ok(done) => self.receive(done),
+            Err(_) => self.ahead = None,
+        }
+    }
+
+    fn remember(&mut self, page: usize, area: Size, protocol: Protocol) {
+        if self.cache.len() >= CACHE_PAGES {
+            self.cache.remove(0);
+        }
+        self.cache.push((page, area, protocol));
+    }
+
+    /// そのページをその大きさで描いたものを覚えているか（裏で描けたものも受け取る）。
+    pub fn is_ready(&mut self, page: usize, area: Size) -> bool {
+        self.collect();
+        self.is_cached(page, area)
+    }
+
+    fn is_cached(&self, page: usize, area: Size) -> bool {
         self.cache.iter().any(|(p, s, _)| *p == page && *s == area)
     }
 
     /// `page`（0始まり）を`area`の大きさ（桁・行）に収めて描けるようにする。描いたものは覚えておく。
     pub fn page(&mut self, page: usize, area: Size) -> Result<&Protocol> {
+        if !self.is_ready(page, area) {
+            self.wait_ahead(page, area);
+        }
         if let Some(i) = self
             .cache
             .iter()
@@ -160,24 +275,13 @@ impl Visual {
             self.cache.push(hit);
         } else {
             let protocol = self.make(page, area)?;
-            if self.cache.len() >= CACHE_PAGES {
-                self.cache.remove(0);
-            }
-            self.cache.push((page, area, protocol));
+            self.remember(page, area, protocol);
         }
         Ok(&self.cache.last().expect("直前に入れた").2)
     }
 
     fn make(&self, page: usize, area: Size) -> Result<Protocol> {
-        let picker = picker();
-        let font = picker.font_size();
-        let (max_w, max_h) = (
-            u32::from(area.width) * u32::from(font.width),
-            u32::from(area.height) * u32::from(font.height),
-        );
-        if max_w == 0 || max_h == 0 {
-            bail!("描く場所がありません");
-        }
+        let (max_w, max_h) = pixels(area)?;
         let image = match &self.kind {
             Kind::Image(img) => img.clone(),
             Kind::Svg(tree) => {
@@ -192,17 +296,41 @@ impl Visual {
                 rasterize_svg(tree, pw, ph)?
             }
             Kind::Pdf(pages) => {
-                let &(w, h) = pages
+                let &size = pages
                     .get(page)
                     .ok_or_else(|| anyhow!("{}ページ目はありません", page + 1))?;
-                let (pw, ph) = fit(w, h, max_w, max_h);
-                render_pdf_page(&self.path, page, pw, ph)?
+                return make_pdf_page(&self.path, page, size, area);
             }
         };
-        picker
-            .new_protocol(image, area, Resize::Fit(Some(FilterType::Triangle)))
-            .map_err(|e| anyhow!("画像にできません: {e}"))
+        encode(image, area)
     }
+}
+
+/// 欄の大きさ（桁・行）を画素に直す。
+fn pixels(area: Size) -> Result<(u32, u32)> {
+    let font = picker().font_size();
+    let (w, h) = (
+        u32::from(area.width) * u32::from(font.width),
+        u32::from(area.height) * u32::from(font.height),
+    );
+    if w == 0 || h == 0 {
+        bail!("描く場所がありません");
+    }
+    Ok((w, h))
+}
+
+/// 画像を端末へ送る形にする。
+fn encode(image: DynamicImage, area: Size) -> Result<Protocol> {
+    picker()
+        .new_protocol(image, area, Resize::Fit(Some(FilterType::Triangle)))
+        .map_err(|e| anyhow!("画像にできません: {e}"))
+}
+
+/// PDFの1ページ（大きさは`size`）を、欄に収めて端末へ送る形にする。
+fn make_pdf_page(path: &Path, page: usize, size: (f64, f64), area: Size) -> Result<Protocol> {
+    let (max_w, max_h) = pixels(area)?;
+    let (w, h) = fit(size.0, size.1, max_w, max_h);
+    encode(render_pdf_page(path, page, w, h)?, area)
 }
 
 /// 覚えておく本文の中の画像の数。
@@ -841,6 +969,36 @@ mod tests {
         assert_eq!(v.page_count(), 1);
         assert!(v.page(0, Size::new(20, 10)).is_ok());
         assert!(v.page(1, Size::new(20, 10)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pages_are_drawn_ahead_and_picked_up() {
+        if Command::new("pdftoppm").arg("-v").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("folio-gfx-ahead-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.pdf");
+        std::fs::write(&path, crate::pdf::tests::minimal_pdf("Hi")).unwrap();
+        let mut v = Visual::open(&path, Format::Pdf).unwrap();
+        let area = Size::new(20, 10);
+        // 無いページだけなら何もしない
+        v.draw_ahead(&[1, 2], area, Duration::ZERO);
+        assert!(v.ahead.is_none());
+        // 待ちが長くても、出す時になればすぐ始めて受け取る
+        v.draw_ahead(&[0], area, Duration::from_secs(60));
+        assert!(!v.is_ready(0, area));
+        let started = std::time::Instant::now();
+        assert!(v.page(0, area).is_ok());
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(v.ahead.is_none() && v.is_ready(0, area));
+        assert_eq!(v.cache.len(), 1);
+        // 裏で描けなかったページは、出す時に理由が分かる
+        std::fs::remove_file(&path).unwrap();
+        let other = Size::new(24, 12);
+        v.draw_ahead(&[0], other, Duration::ZERO);
+        assert!(v.page(0, other).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

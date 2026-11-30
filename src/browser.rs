@@ -26,7 +26,7 @@ use crate::graphics::InlineImages;
 use crate::graphics::Visual;
 use crate::highlight::Highlighter;
 use crate::office;
-use crate::pageview::{Move, WheelGate, moved};
+use crate::pageview::{Move, WheelGate, moved, neighbors};
 use crate::render::{self, Flow, ImageSlot, Options, Rendered, TableSpan, Theme};
 use crate::search;
 use crate::select::{self, Dragger};
@@ -39,6 +39,8 @@ pub const PDF_PREVIEW_MAX_BYTES: u64 = 50 * 1024 * 1024;
 
 /// カーソルが止まってからPowerPointの変換を始めるまでの間（流し見る間は走らせない）。
 const CONVERT_DELAY: Duration = Duration::from_millis(250);
+/// プレビューを開いてから隣のページを先に描き始めるまでの間（流し見る間は描かない）。
+const AHEAD_DELAY: Duration = Duration::from_millis(250);
 /// 変換が終わったかを見る間隔。
 const CONVERT_POLL: Duration = Duration::from_millis(50);
 
@@ -286,6 +288,8 @@ struct VisualPreview {
     visual: Result<Visual, String>,
     /// 出しているページ（0始まり）
     page: usize,
+    /// 最後にめくった向き（まだめくっていなければ`None`）
+    flipped: Option<isize>,
     /// ホイールでめくりすぎないための関所
     wheel: WheelGate,
 }
@@ -295,6 +299,7 @@ impl VisualPreview {
     fn flip(&mut self, delta: isize) {
         if let Ok(v) = &self.visual {
             self.page = moved(self.page, v.page_count(), Move::By(delta));
+            self.flipped = Some(delta);
         }
     }
 }
@@ -1230,6 +1235,7 @@ impl<'c> Browser<'c> {
                 source,
                 visual,
                 page,
+                flipped: None,
                 wheel: WheelGate::default(),
             });
         }
@@ -1253,6 +1259,12 @@ impl<'c> Browser<'c> {
             }
             Err(e) => frame.render_widget(Paragraph::new(format!("{e:#}")).red(), body),
         }
+        // めくり始めたら隣をすぐ先に描く。開いただけなら、カーソルが止まってから
+        visual.draw_ahead(
+            &neighbors(vp.page, vp.flipped.is_some_and(|d| d < 0)),
+            body.as_size(),
+            vp.flipped.map_or(AHEAD_DELAY, |_| Duration::ZERO),
+        );
         let text = match visual.dimensions() {
             Some((w, h)) => format!("{w}×{h}"),
             None if visual.page_count() > 1 => format!(

@@ -167,18 +167,27 @@ pub fn run(
     let mut message: Option<String> = None;
     *page = (*page).min(visual.page_count().saturating_sub(1));
     let mut dirty = true;
+    // 画面に出ているページと、めくった向き
+    let mut shown: Option<usize> = None;
+    let mut back = false;
     loop {
         if dirty {
             // 描くのに時間がかかるページは、先に知らせを出してから描く
             let area = body_area(terminal.size()?.into());
-            let cached = visual.is_cached(*page, area.as_size());
-            if !cached {
-                terminal.draw(|f| {
-                    draw_status(f, visual, name, *page, Some("描いています…"), can_text)
+            if !visual.is_ready(*page, area.as_size()) {
+                // 描く間も前のページを残す（消すと、めくるたびに点滅して遅く感じる）
+                let keep = shown.filter(|&p| visual.is_ready(p, area.as_size()));
+                let notice = format!("{}ページ目を描いています…", *page + 1);
+                terminal.draw(|f| match keep {
+                    Some(p) => draw(f, visual, name, p, Some(&notice), can_text),
+                    None => draw_status(f, visual, name, *page, Some(&notice), can_text),
                 })?;
             }
             terminal.draw(|f| draw(f, visual, name, *page, message.as_deref(), can_text))?;
             wheel.settle(Instant::now());
+            shown = Some(*page);
+            // 読んでいる向きの隣を先に描いておく
+            visual.draw_ahead(&neighbors(*page, back), area.as_size(), Duration::ZERO);
         }
         dirty = true;
         let step = match event::read()? {
@@ -223,9 +232,20 @@ pub fn run(
                     "最後のページです".into()
                 });
             }
+            if next != *page {
+                back = next < *page;
+            }
             *page = next;
         }
     }
+}
+
+/// 先に描いておくページ。めくっている向き（`back`なら前）の隣を先にする。
+pub fn neighbors(page: usize, back: bool) -> Vec<usize> {
+    let next = Some(page + 1);
+    let prev = page.checked_sub(1);
+    let order = if back { [prev, next] } else { [next, prev] };
+    order.into_iter().flatten().collect()
 }
 
 /// 画面のうち、絵を描く場所（下の1行はステータス行）。
@@ -322,6 +342,13 @@ mod tests {
         assert_eq!(feed(&mut k, "[["), Some(Ok(Move::By(-1))));
         assert_eq!(feed(&mut k, "i"), Some(Err(Exit::ToText)));
         assert_eq!(feed(&mut k, "q"), Some(Err(Exit::Quit)));
+    }
+
+    #[test]
+    fn neighbors_follow_the_direction() {
+        assert_eq!(neighbors(3, false), [4, 2]);
+        assert_eq!(neighbors(3, true), [2, 4]);
+        assert_eq!(neighbors(0, true), [1]);
     }
 
     #[test]
