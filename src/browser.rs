@@ -25,6 +25,7 @@ use crate::format::Format;
 use crate::graphics::InlineImages;
 use crate::graphics::Visual;
 use crate::highlight::Highlighter;
+use crate::office;
 use crate::pageview::{Move, WheelGate, moved};
 use crate::render::{self, Flow, ImageSlot, Options, Rendered, TableSpan, Theme};
 use crate::search;
@@ -33,8 +34,13 @@ use crate::viewer;
 
 /// プレビューで読む上限（バイト）。これより大きいファイルは読まない。
 pub const PREVIEW_MAX_BYTES: u64 = 1024 * 1024;
-/// PDFと画像は読む時間で決まり、数MBでも0.3秒ほどで済むので上限を別に持つ。
+/// PDF・PowerPoint・画像は読む時間で決まり、数MBでも0.3秒ほどで済むので上限を別に持つ。
 pub const PDF_PREVIEW_MAX_BYTES: u64 = 50 * 1024 * 1024;
+
+/// カーソルが止まってからPowerPointの変換を始めるまでの間（流し見る間は走らせない）。
+const CONVERT_DELAY: Duration = Duration::from_millis(250);
+/// 変換が終わったかを見る間隔。
+const CONVERT_POLL: Duration = Duration::from_millis(50);
 
 /// 同じ項目への2回のクリックをダブルクリックとみなす間隔。
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -274,6 +280,8 @@ fn scroll_caption(scroll: usize, height: usize, total: usize) -> String {
 /// 見た目で出すプレビュー（画像ファイルと、描ける端末でのPDF）。
 struct VisualPreview {
     path: PathBuf,
+    /// 実際に開いたファイル（PowerPointなら変換したPDF、他は`path`と同じ）
+    source: PathBuf,
     /// 開けなければその理由
     visual: Result<Visual, String>,
     /// 出しているページ（0始まり）
@@ -291,15 +299,32 @@ impl VisualPreview {
     }
 }
 
+/// カーソルの下のPowerPointの変換。
+struct Slides {
+    /// 変換結果の置き場所（元のファイルが変わると変わる）
+    pdf: PathBuf,
+    state: SlidesState,
+}
+
+enum SlidesState {
+    Converting(office::Job),
+    Ready,
+    Failed(String),
+}
+
 /// 見た目でプレビューするか。画像ファイルはいつも（描けない端末ではブロック文字で近似）、
-/// PDFは画素で描ける端末でだけ（ブロック文字では読めないので文字にする）。大きすぎるものは出さない。
+/// PDFとPowerPointは画素で描ける端末でだけ（ブロック文字では読めないので文字にする）。大きすぎるものは出さない。
 fn wants_visual(path: &Path) -> bool {
     let visual = match crate::format::resolve(path, None) {
         Format::Image => true,
-        Format::Pdf => crate::graphics::can_draw(),
+        Format::Pdf | Format::Slides => crate::graphics::can_draw(),
         _ => false,
     };
     visual && fs::metadata(path).is_ok_and(|m| m.len() <= PDF_PREVIEW_MAX_BYTES)
+}
+
+fn is_slides(entry: &Entry) -> bool {
+    !entry.is_dir && crate::format::resolve(&entry.path, None) == Format::Slides
 }
 
 /// 右ペインの状態。カーソルの項目が変わった時だけ作り直す。
@@ -332,6 +357,7 @@ struct Browser<'c> {
     show_hidden: bool,
     preview: Option<Preview>,
     visual_preview: Option<VisualPreview>,
+    slides: Option<Slides>,
     message: Option<String>,
     pending_g: bool,
     list_height: usize,
@@ -401,6 +427,7 @@ impl<'c> Browser<'c> {
             show_hidden: config.browse.show_hidden,
             preview: None,
             visual_preview: None,
+            slides: None,
             message: None,
             pending_g: false,
             list_height: 1,
@@ -454,6 +481,11 @@ impl<'c> Browser<'c> {
                 if let Some(vp) = self.visual_preview.as_mut() {
                     vp.wheel.settle(Instant::now());
                 }
+            }
+            // 変換を待つ間は、終わったら描き直せるように時々起きる
+            if self.converting() && !event::poll(CONVERT_POLL)? {
+                dirty = self.take_converted();
+                continue;
             }
             dirty = match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -1047,6 +1079,18 @@ impl<'c> Browser<'c> {
             ..area
         };
         self.preview_inner = inner;
+        // PowerPointは変換が済んでから、出来たPDFを出す
+        let slides = self.current().filter(|e| is_slides(e)).cloned();
+        if let Some(entry) = &slides {
+            if let Some(notice) = self.prepare_slides(&entry.path) {
+                self.preview = None;
+                let line = Line::from(notice).dim();
+                frame.render_widget(Paragraph::new(line), inner);
+                return;
+            }
+        } else {
+            self.slides = None; // 変換の途中なら止める
+        }
         if let Some(entry) = self.current().cloned()
             && !entry.is_dir
             && wants_visual(&entry.path)
@@ -1098,14 +1142,94 @@ impl<'c> Browser<'c> {
         }
     }
 
-    /// 画像・PDFの見た目のプレビュー。下の1行に大きさかページ数を添える。
+    /// PowerPointの変換結果を用意する。まだ出せない時は、欄に出す知らせを返す。
+    fn prepare_slides(&mut self, path: &Path) -> Option<String> {
+        let pdf = match office::pdf_path(path) {
+            Ok(p) => p,
+            Err(e) => {
+                self.slides = None;
+                return Some(format!("プレビューなし（{e:#}）"));
+            }
+        };
+        if self.slides.as_ref().is_none_or(|s| s.pdf != pdf) {
+            let size = fs::metadata(path).map_or(0, |m| m.len());
+            let state = if pdf.exists() {
+                SlidesState::Ready
+            } else if size > PDF_PREVIEW_MAX_BYTES {
+                SlidesState::Failed(format!(
+                    "{}。{}を超える。Enterで全画面",
+                    human_size(size),
+                    human_size(PDF_PREVIEW_MAX_BYTES)
+                ))
+            } else {
+                SlidesState::Converting(office::Job::start(path, CONVERT_DELAY))
+            };
+            self.preview = None;
+            self.slides = Some(Slides { pdf, state });
+        }
+        let slides = self.slides.as_mut()?;
+        // 全画面で開いた時に変換が済んでいることもある
+        if !matches!(slides.state, SlidesState::Ready) && slides.pdf.exists() {
+            slides.state = SlidesState::Ready;
+        }
+        match &slides.state {
+            SlidesState::Ready => None,
+            SlidesState::Converting(_) => Some("LibreOfficeで変換しています…".to_string()),
+            SlidesState::Failed(e) => Some(format!("プレビューなし（{e}）")),
+        }
+    }
+
+    fn converting(&self) -> bool {
+        matches!(
+            &self.slides,
+            Some(Slides {
+                state: SlidesState::Converting(_),
+                ..
+            })
+        )
+    }
+
+    /// 変換が終わっていれば受け取る。終わっていたら`true`。
+    fn take_converted(&mut self) -> bool {
+        let Some(slides) = &mut self.slides else {
+            return false;
+        };
+        let SlidesState::Converting(job) = &slides.state else {
+            return false;
+        };
+        let Some(done) = job.poll() else {
+            return false;
+        };
+        slides.state = match done {
+            Ok(_) => SlidesState::Ready,
+            Err(e) => SlidesState::Failed(e),
+        };
+        true
+    }
+
+    /// プレビューで実際に読むファイル（PowerPointなら変換したPDF）。
+    fn preview_source(&self, path: &Path) -> PathBuf {
+        match &self.slides {
+            Some(s) if crate::format::resolve(path, None) == Format::Slides => s.pdf.clone(),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// 画像・PDF・PowerPointの見た目のプレビュー。下の1行に大きさかページ数を添える。
     fn draw_visual_preview(&mut self, frame: &mut Frame, area: Rect, path: &Path) {
-        if self.visual_preview.as_ref().is_none_or(|v| v.path != path) {
-            let format = crate::format::resolve(path, None);
+        let source = self.preview_source(path);
+        let same = self.visual_preview.as_ref().filter(|v| v.path == path);
+        if same.is_none_or(|v| v.source != source) {
+            let format = crate::format::resolve(&source, None);
+            let visual = Visual::open(&source, format).map_err(|e| format!("{e:#}"));
+            // 変換し直した時は、見ていたページのまま
+            let last = visual.as_ref().map_or(0, |v| v.page_count() - 1);
+            let page = same.map_or(0, |v| v.page.min(last));
             self.visual_preview = Some(VisualPreview {
                 path: path.to_path_buf(),
-                visual: Visual::open(path, format).map_err(|e| format!("{e:#}")),
-                page: 0,
+                source,
+                visual,
+                page,
                 wheel: WheelGate::default(),
             });
         }
@@ -1227,15 +1351,16 @@ impl<'c> Browser<'c> {
                 ),
             };
         }
-        match read_for_preview(&entry.path) {
+        let path = self.preview_source(&entry.path);
+        match read_for_preview(&path) {
             PreviewSource::Skip(reason) => (
                 lines_only(vec![Line::from(reason).dim()]),
                 Vec::new(),
                 false,
             ),
             PreviewSource::Text(source) => {
-                let format = Format::detect(&entry.path, |e| self.highlighter.supports(e));
-                let blocks = format.parse(&entry.path, &source);
+                let format = Format::detect(&path, |e| self.highlighter.supports(e));
+                let blocks = format.parse(&path, &source);
                 let rendered = render::render_with_images(
                     &blocks,
                     width.saturating_sub(2),

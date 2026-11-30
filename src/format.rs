@@ -1,4 +1,4 @@
-//! ファイルの形式（マークダウン・ソースコード・CSV/TSV・プレーンテキスト・PDF・画像）の判定と、
+//! ファイルの形式（マークダウン・ソースコード・CSV/TSV・プレーンテキスト・PDF・PowerPoint・画像）の判定と、
 //! 各形式をブロック構造へ変換する入口。中核の一部で、ターミナルには触らない。
 
 use std::fmt;
@@ -8,6 +8,7 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 
 use crate::document::{self, Block, Inline};
+use crate::office;
 use crate::pdf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum Format {
     Text,
     /// 文字だけを抜き出して読む（中身は`pdftotext`の出力）
     Pdf,
+    /// PowerPoint（LibreOfficeでPDFにしてから、PDFと同じに扱う）
+    Slides,
     /// 画像ファイル（見た目でだけ出す）
     Image,
 }
@@ -32,6 +35,7 @@ impl Format {
             "csv" => Format::Csv,
             "tsv" => Format::Tsv,
             "pdf" => Format::Pdf,
+            "pptx" | "pptm" | "ppsx" | "ppsm" | "ppt" | "pps" => Format::Slides,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "svgz" => Format::Image,
             "txt" | "text" | "" => Format::Text,
             e if knows_ext(e) => Format::Code,
@@ -50,7 +54,7 @@ impl Format {
             Format::Csv => parse_delimited(source, b','),
             Format::Tsv => parse_delimited(source, b'\t'),
             Format::Text => parse_text(source),
-            Format::Pdf => pdf::parse(source),
+            Format::Pdf | Format::Slides => pdf::parse(source),
             Format::Image => vec![Block::Paragraph(vec![Inline::plain(
                 "（画像ファイル。folio viewかファイラーで見た目を出せます）",
             )])],
@@ -69,9 +73,10 @@ impl FromStr for Format {
             "tsv" => Ok(Format::Tsv),
             "text" | "txt" => Ok(Format::Text),
             "pdf" => Ok(Format::Pdf),
+            "slides" | "pptx" => Ok(Format::Slides),
             "image" => Ok(Format::Image),
             other => Err(format!(
-                "{other}は形式として解釈できません（markdown / code / csv / tsv / text / pdf / image）"
+                "{other}は形式として解釈できません（markdown / code / csv / tsv / text / pdf / slides / image）"
             )),
         }
     }
@@ -86,17 +91,19 @@ impl fmt::Display for Format {
             Format::Tsv => "tsv",
             Format::Text => "text",
             Format::Pdf => "pdf",
+            Format::Slides => "slides",
             Format::Image => "image",
         };
         f.write_str(name)
     }
 }
 
-/// 形式に応じてファイルの中身を文字列で読む。PDFは文字を抜き出し、他はUTF-8として読む
+/// 形式に応じてファイルの中身を文字列で読む。PDFとPowerPointは文字を抜き出し、他はUTF-8として読む
 /// （文字コードの自動判定はしない）。`format`が無ければ拡張子で決める。
 pub fn read_source(path: &Path, format: Option<Format>) -> Result<String> {
     match resolve(path, format) {
         Format::Pdf => return pdf::extract(path),
+        Format::Slides => return pdf::extract(&office::to_pdf(path)?),
         Format::Image => return Ok(String::new()), // 文字としては読まない
         _ => {}
     }
@@ -123,7 +130,12 @@ pub fn resolve(path: &Path, format: Option<Format>) -> Format {
 impl Format {
     /// 見た目（画像）で出せる形式か。
     pub fn is_visual(self) -> bool {
-        matches!(self, Format::Pdf | Format::Image)
+        matches!(self, Format::Pdf | Format::Slides | Format::Image)
+    }
+
+    /// ページのある形式か（見た目と文字を`i`で行き来できる）。
+    pub fn is_paged(self) -> bool {
+        matches!(self, Format::Pdf | Format::Slides)
     }
 }
 
@@ -215,6 +227,8 @@ mod tests {
         assert_eq!(d("LICENSE"), Format::Text);
         assert_eq!(d("a.txt"), Format::Text);
         assert_eq!(d("a.PDF"), Format::Pdf);
+        assert_eq!(d("a.PPTX"), Format::Slides);
+        assert_eq!(d("a.ppt"), Format::Slides);
         assert_eq!(d("a.JPG"), Format::Image);
         assert_eq!(d("a.webp"), Format::Image);
         assert_eq!(d("a.SVG"), Format::Image);
@@ -226,6 +240,7 @@ mod tests {
         assert_eq!("md".parse::<Format>().unwrap(), Format::Markdown);
         assert_eq!("TSV".parse::<Format>().unwrap(), Format::Tsv);
         assert_eq!("pdf".parse::<Format>().unwrap(), Format::Pdf);
+        assert_eq!("slides".parse::<Format>().unwrap(), Format::Slides);
         assert!("xlsx".parse::<Format>().is_err());
     }
 

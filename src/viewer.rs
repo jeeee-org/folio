@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{
@@ -24,6 +25,7 @@ use crate::document;
 use crate::format::{self, Format};
 use crate::graphics::{self, Visual};
 use crate::highlight::Highlighter;
+use crate::office;
 use crate::pageview;
 use crate::render::{self, Options, Rendered, Theme};
 use crate::search::{self, Match};
@@ -38,8 +40,9 @@ const TOC_MIN_WIDTH: u16 = 24;
 /// ホイール1回で動かす行数（項目数）。
 pub const WHEEL_STEP: isize = 5;
 
-/// PDF・画像で`e`を押した時の知らせ。
-pub const NOT_EDITABLE: &str = "PDF・画像は編集できません（ファイラーのoで外部アプリに開けます）";
+/// PDF・PowerPoint・画像で`e`を押した時の知らせ。
+pub const NOT_EDITABLE: &str =
+    "PDF・PowerPoint・画像は編集できません（ファイラーのoで外部アプリに開けます）";
 
 /// 端末にマウスを受け取らせているか。エディタに渡す間だけ止めて戻すために覚えておく。
 static MOUSE_CAPTURE: AtomicBool = AtomicBool::new(false);
@@ -110,7 +113,7 @@ pub fn view_in(
     view_in_at(terminal, path, config, format, &mut 0)
 }
 
-/// `view_in`と同じ。PDFは`page`（0始まり）のページから開き、閉じた時のページを`page`に返す。
+/// `view_in`と同じ。PDFとPowerPointは`page`（0始まり）のページから開き、閉じた時のページを`page`に返す。
 pub fn view_in_at(
     terminal: &mut DefaultTerminal,
     path: &Path,
@@ -120,7 +123,7 @@ pub fn view_in_at(
 ) -> Result<()> {
     let result = match format::resolve(path, format) {
         Format::Image => view_image(terminal, path),
-        Format::Pdf => view_pdf(terminal, path, config, page),
+        f @ (Format::Pdf | Format::Slides) => view_pages(terminal, path, f, config, page),
         _ => {
             let source = format::read_source(path, format)?;
             let mut app = App::new(path, &source, config, format)?;
@@ -138,28 +141,33 @@ fn view_image(terminal: &mut DefaultTerminal, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// PDFを、描ける端末では見た目で、描けなければ文字で出す。`i`で行き来し、ページは引き継ぐ。
-fn view_pdf(
+/// PDFとPowerPointを、描ける端末では見た目で、描けなければ文字で出す。`i`で行き来し、
+/// ページは引き継ぐ。PowerPointは先にPDFへ変換する。
+fn view_pages(
     terminal: &mut DefaultTerminal,
     path: &Path,
+    format: Format,
     config: &Config,
     page: &mut usize,
 ) -> Result<()> {
+    let Some(mut pdf) = pdf_for(terminal, path, format)? else {
+        return Ok(()); // 変換の途中でやめた
+    };
     let mut visual = None;
     let mut text: Option<App> = None;
     let mut image_mode = graphics::can_draw();
     if !image_mode {
-        text_app(&mut text, path, config)?.jump_page = Some(*page);
+        text_app(&mut text, path, format, config)?.jump_page = Some(*page);
     }
     loop {
         if image_mode {
             if visual.is_none() {
-                match Visual::open(path, Format::Pdf) {
+                match Visual::open(&pdf, Format::Pdf) {
                     Ok(v) => visual = Some(v),
                     Err(err) => {
                         // 見た目を出せなければ文字の表示へ（理由はステータス行に）
                         image_mode = false;
-                        let app = text_app(&mut text, path, config)?;
+                        let app = text_app(&mut text, path, format, config)?;
                         app.message = Some(format!("見た目を出せません: {err:#}"));
                         app.jump_page = Some(*page);
                         continue;
@@ -171,11 +179,11 @@ fn view_pdf(
                 pageview::Exit::Quit => return Ok(()),
                 pageview::Exit::ToText => {
                     image_mode = false;
-                    text_app(&mut text, path, config)?.jump_page = Some(*page);
+                    text_app(&mut text, path, format, config)?.jump_page = Some(*page);
                 }
             }
         } else {
-            let app = text_app(&mut text, path, config)?;
+            let app = text_app(&mut text, path, format, config)?;
             app.quit = false;
             app.run(terminal)?;
             // 文字の表示で上端にあるページ（見出しはページごとに1つ）を引き継ぐ
@@ -184,17 +192,70 @@ fn view_pdf(
                 return Ok(());
             }
             app.to_image = false;
-            image_mode = true;
+            // PowerPointが変わっていたら、変換し直したものを出す
+            match pdf_for(terminal, path, format) {
+                Ok(Some(now)) => {
+                    if now != pdf {
+                        pdf = now;
+                        visual = None;
+                    }
+                    image_mode = true;
+                }
+                Ok(None) => app.jump_page = Some(*page),
+                Err(err) => {
+                    app.message = Some(format!("見た目を出せません: {err:#}"));
+                    app.jump_page = Some(*page);
+                }
+            }
         }
         terminal.clear()?;
     }
 }
 
-/// PDFの文字の表示を、初めて要る時に作る。
-fn text_app<'a>(text: &'a mut Option<App>, path: &Path, config: &Config) -> Result<&'a mut App> {
+/// 見た目を出すPDF。PowerPointなら変換し、待つ間は知らせを出す（`q`でやめると`None`）。
+fn pdf_for(terminal: &mut DefaultTerminal, path: &Path, format: Format) -> Result<Option<PathBuf>> {
+    if format != Format::Slides {
+        return Ok(Some(path.to_path_buf()));
+    }
+    let pdf = office::pdf_path(path)?;
+    if pdf.exists() {
+        return Ok(Some(pdf));
+    }
+    let started = Instant::now();
+    let job = office::Job::start(path, Duration::ZERO);
+    loop {
+        if let Some(done) = job.poll() {
+            return done.map(Some).map_err(anyhow::Error::msg);
+        }
+        terminal.draw(|f| {
+            let text = format!(
+                " {}をLibreOfficeで変換しています…（{}秒）  q:やめる",
+                display_name(path),
+                started.elapsed().as_secs()
+            );
+            f.render_widget(Paragraph::new(text), f.area());
+        })?;
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+            && (matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                || key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return Ok(None);
+        }
+    }
+}
+
+/// PDF・PowerPointの文字の表示を、初めて要る時に作る。
+fn text_app<'a>(
+    text: &'a mut Option<App>,
+    path: &Path,
+    format: Format,
+    config: &Config,
+) -> Result<&'a mut App> {
     if text.is_none() {
-        let source = format::read_source(path, Some(Format::Pdf))?;
-        *text = Some(App::new(path, &source, config, Some(Format::Pdf))?);
+        let source = format::read_source(path, Some(format))?;
+        *text = Some(App::new(path, &source, config, Some(format))?);
     }
     Ok(text.as_mut().expect("直前に作った"))
 }
@@ -624,7 +685,7 @@ impl App {
             "j/k:選ぶ  Enter:飛ぶ  t/Esc:閉じる  q:終了 ".to_string()
         } else if self.search.is_some() {
             "n/N:次/前のヒット  Esc:検索解除  /:再検索  q:終了 ".to_string()
-        } else if self.format == Format::Pdf {
+        } else if self.format.is_paged() {
             "j/k d/u gg/G:移動  ]]/[[:ページ  t:目次  /:検索  i:見た目  r:再読込  q:終了 "
                 .to_string()
         } else {
@@ -720,7 +781,7 @@ impl App {
             KeyCode::Char('n') => self.next_match(1),
             KeyCode::Char('N') => self.next_match(-1),
             KeyCode::Char('e') => return Action::Edit,
-            KeyCode::Char('i') if self.format == Format::Pdf => {
+            KeyCode::Char('i') if self.format.is_paged() => {
                 self.to_image = true;
                 self.quit = true;
             }

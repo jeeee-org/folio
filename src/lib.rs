@@ -15,6 +15,7 @@ pub mod format;
 pub mod graphics;
 pub mod highlight;
 pub mod history;
+pub mod office;
 pub mod pageview;
 pub mod pdf;
 pub mod practice;

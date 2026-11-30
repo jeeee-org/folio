@@ -2,7 +2,7 @@
 
 ターミナルの中で文書を読み、そのまま編集に入るための道具。Rust製。
 
-ファイラー`folio browse`で辿り、マークダウンをVSCodeのプレビューに近い見やすさで読み、`e`でvimに入る。プレーンテキスト・ソースコード（ハイライト付き）・CSV/TSV（表）も読め、PDFと画像は見た目のまま見られる。マウス操作・vimの移動の練習モードもある。
+ファイラー`folio browse`で辿り、マークダウンをVSCodeのプレビューに近い見やすさで読み、`e`でvimに入る。プレーンテキスト・ソースコード（ハイライト付き）・CSV/TSV（表）も読め、PDF・PowerPoint・画像は見た目のまま見られる。マウス操作・vimの移動の練習モードもある。
 
 - 何を作るか: [REQUIREMENTS.md](REQUIREMENTS.md)
 - 今どこにいるか: [PROGRESS.md](PROGRESS.md)
@@ -12,8 +12,8 @@
 ```bash
 cargo install --path .        # ~/.cargo/bin/folio
 cargo install --path . --force   # 入れ直す時。同じ版だと--force無しでは何もせずに終わる
-folio view README.md          # TUIで読む。形式は拡張子で判定（md / csv / tsv / pdf / 画像 / ソースコード / それ以外はテキスト）
-folio view data.txt --format csv              # 判定を上書き（markdown / code / csv / tsv / text / pdf / image）
+folio view README.md          # TUIで読む。形式は拡張子で判定（md / csv / tsv / pdf / pptx / 画像 / ソースコード / それ以外はテキスト）
+folio view data.txt --format csv              # 判定を上書き（markdown / code / csv / tsv / text / pdf / slides / image）
 folio render --width 80 README.md | less -R   # TUIを開かずANSI出力
 ```
 
@@ -32,7 +32,7 @@ Rustの無いマシンで使う時は、手元でビルドした`~/.cargo/bin/fo
 | vimで編集／再読込 | `e`／`r` |
 | 終了 | `q`（`Esc`は解除するものが無い時だけ終了） |
 
-## PDFと画像を見た目で見る
+## PDF・PowerPoint・画像を見た目で見る
 
 画像ファイル（png・jpg・gif・webp・bmp・svg）とPDFは、端末に画像として描く。SVGは欄の大きさに合わせて描き直すので、小さな図も拡大してぼやけない。透明な背景は白で埋め、中の文字はこのPCのフォント（fontconfigが日本語に選ぶもの）で描く。PDFは1画面に1ページで、ブラウザで開いた時と同じ見た目（図・画像・レイアウトごと）になる。ファイラーのプレビュー欄にも出る。PDFはプレビューでも`J` `K`かホイールでめくれ、`Enter`でそのページから全画面になる（閉じると全画面で見ていたページがプレビューに残る）。
 
@@ -41,7 +41,7 @@ Rustの無いマシンで使う時は、手元でビルドした`~/.cargo/bin/fo
 | 次／前のページ | `j` `k`（`l` `h`、`Space` `d` `Enter`／`u`、`]]`／`[[`でも）。ホイールは1回の操作で1枚 |
 | 最初／最後のページ | `gg`／`G` |
 | nページ目へ | 数字に続けて`G`（`12G`など） |
-| 文字で読む表示との切り替え（PDFだけ） | `i` |
+| 文字で読む表示との切り替え（PDFとPowerPoint） | `i` |
 | 閉じる | `q` |
 
 描けるのは、Kitty方式かsixelで画像を受け取る端末（Ghostty・kitty・WezTerm・Windows Terminal・Ptyxisなど）。起動した時に端末へ問い合わせて自動で選び、ステータス行に出す。描けない端末では、画像はブロック文字で近似し、PDFは文字の表示から始まる。決め打ちしたい時は環境変数`FOLIO_GRAPHICS`に`kitty`・`sixel`・`halfblocks`のどれかを入れる。tmux・screenの中では端末へ問い合わせずブロック文字にする（問い合わせが外へ届かないと、起動直後のキーを横取りしてしまうため。tmuxの中で描くのは次の段階）。
@@ -52,7 +52,9 @@ Rustの無いマシンで使う時は、手元でビルドした`~/.cargo/bin/fo
 
 表示の大きさを決めたい時は、HTMLの`<img>`で書く（GitHubやVS Codeのプレビューでも同じ大きさになる書き方）。`<img src="図/a.png" width="640">`や`width="640px"`は画素、`width="50%"`は表示欄の幅に対する割合で、縦横比は保つ。`height`も書ける（画素だけ。幅と両方書けばその枠に収める）。指定があれば元の画像より大きくもするが、表示欄より大きい時は欄に収める。`src`の辿り方と`alt`の扱いは`![]()`と同じで、段落に`<img>`だけ（`<p align="center">`や`<a>`で包んでもよい）の時に描く。指定の無い画像の最大幅は設定の`view.image_max_width`で決める。
 
-PDFはpopplerの`pdftotext`・`pdftoppm`・`pdfinfo`を呼ぶので、使うマシンに入れておく（Debian/Ubuntuなら`sudo apt install poppler-utils`）。PDFと画像は`e`では開かない（ファイラーの`o`で外部アプリへ）。
+PDFはpopplerの`pdftotext`・`pdftoppm`・`pdfinfo`を呼ぶので、使うマシンに入れておく（Debian/Ubuntuなら`sudo apt install poppler-utils`）。PDF・PowerPoint・画像は`e`では開かない（ファイラーの`o`で外部アプリへ）。
+
+PowerPoint（pptx・pptm・ppsx・ppsm・ppt・pps）は、LibreOfficeでPDFに変換してからPDFと同じに扱う。1画面に1スライドで、キー・プレビュー・`i`での文字の表示もPDFと同じ。使うマシンにLibreOfficeとpopplerを入れておく（Debian/Ubuntuなら`sudo apt install libreoffice-impress poppler-utils`）。変換を待つ間は知らせを出し、ファイラーでは裏で変換するので他の項目へ移れる。変換結果は`~/.cache/folio/slides`に自分だけが読める形で置き、元のファイルが変わるまで使い回す（最大50個・30日。フォルダごと消しても困らない）。非表示のスライドも出す。アニメーション・動画は再現せず、このPCに無いフォントは別のもので描くので改行の位置がずれることがある。パスワード付きのファイルは開けない。マクロは動かさない。
 
 ## ファイルを選んで読む（ファイラーの第一歩）
 
@@ -71,7 +73,7 @@ folio browse ~/notes    # 開始ディレクトリを指定
 | 改名 | `r`。今の名前を編集。既存名への上書きは拒む |
 | ごみ箱へ | `d`。`y`で実行。`~/.local/share/Trash`へ（XDG Trash。別ファイルシステムはコピーしてから消す） |
 | コピー／移動 | `y`（コピー元）または`x`（移動元）で覚え、行き先で`p`。同名があれば`y/N`で聞いてから上書き。`Esc`で忘れる |
-| 外部アプリで開く | `o`（`wslview`があればそれ、無ければ`xdg-open`。画像・PDFなど） |
+| 外部アプリで開く | `o`（`wslview`があればそれ、無ければ`xdg-open`。画像・PDF・PowerPointなど） |
 | 隠しファイル／再読込 | `.`／`R` |
 | プレビューのスクロール | `J` `K` |
 | 終了 | `q` |
@@ -160,7 +162,7 @@ url = "darkgray"        # Uキーで表示するURL
 
 ## 状態
 
-P1（ビューアー・vim往復）、P2（目次・検索・表・設定）、P3（テキスト・ソースコード・CSV/TSV）、P4（vimの移動の練習モード）、P5（`folio browse`: 一覧・移動・プレビュー）、P6（作成・改名・ごみ箱）、P7（コピー・移動・外部アプリ）、P8（マウス操作: クリック・ホイール・ドラッグでコピー・右クリックでパス）まで完了。P9（画像を描く: 画像ファイルとPDFの見た目）、P10（マークダウンの中の画像）、P11（SVGを描く）まで完了。日常の入口はfolioへ。
+P1（ビューアー・vim往復）、P2（目次・検索・表・設定）、P3（テキスト・ソースコード・CSV/TSV）、P4（vimの移動の練習モード）、P5（`folio browse`: 一覧・移動・プレビュー）、P6（作成・改名・ごみ箱）、P7（コピー・移動・外部アプリ）、P8（マウス操作: クリック・ホイール・ドラッグでコピー・右クリックでパス）まで完了。P9（画像を描く: 画像ファイルとPDFの見た目）、P10（マークダウンの中の画像）、P11（SVGを描く）まで完了。P12（PowerPointの見た目を出す）は実装済みで確認待ち。日常の入口はfolioへ。
 
 ## 開発
 
