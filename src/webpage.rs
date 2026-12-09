@@ -28,8 +28,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::graphics;
 use crate::pageview::Exit;
 
-/// 覚えておくタイルの数。
-const CACHE_TILES: usize = 8;
+/// 覚えておくタイルの数。端末も送った画像を覚えていて、溜まりすぎると古いものから捨てる
+/// （見えている途中の画像が消える）。なので少なめにし、捨てたタイルは端末からも消す。
+const CACHE_TILES: usize = 3;
 /// 読み込んでおくPNGの数。
 const CACHE_SEGMENTS: usize = 3;
 
@@ -39,6 +40,17 @@ pub struct WebPage {
     tiles: Vec<(Tile, Result<SlicedProtocol, String>)>,
     /// 裏で先に作っているタイル
     ahead: Option<(Tile, Receiver<Result<SlicedProtocol, String>>)>,
+    /// Kitty方式で送る画像の番号の元（このページで1つ）
+    nonce: u32,
+    /// 捨てたので端末から消す画像の番号
+    forget: Vec<u32>,
+}
+
+impl Drop for WebPage {
+    fn drop(&mut self) {
+        let ids: Vec<u32> = self.tiles.iter().map(|(t, _)| t.id(self.nonce)).collect();
+        graphics::forget_kitty_images(&ids);
+    }
 }
 
 /// 撮った画像（上から順のPNG）と、読み込んだもの。
@@ -53,11 +65,21 @@ struct Source {
 }
 
 /// 表示欄の幅`cols`・高さ`rows`で区切った`index`番目のタイル。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Tile {
     cols: u16,
     rows: u16,
     index: usize,
+}
+
+impl Tile {
+    /// Kitty方式で送る時の画像の番号（0にはしない）。
+    fn id(self, nonce: u32) -> u32 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (nonce, self).hash(&mut h);
+        (h.finish() as u32).max(1)
+    }
 }
 
 impl WebPage {
@@ -84,6 +106,8 @@ impl WebPage {
             },
             tiles: Vec::new(),
             ahead: None,
+            nonce: graphics::fresh_nonce(),
+            forget: Vec::new(),
         })
     }
 
@@ -112,6 +136,7 @@ impl WebPage {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        graphics::forget_kitty_images(&std::mem::take(&mut self.forget));
         let tile_rows = usize::from(area.height);
         let first = top / tile_rows;
         let count = self.rows(area.width).div_ceil(tile_rows);
@@ -167,16 +192,18 @@ impl WebPage {
             return;
         }
         let mut source = self.source.fresh();
+        let id = tile.id(self.nonce);
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let _ = tx.send(source.make_tile(tile).map_err(|e| format!("{e:#}")));
+            let _ = tx.send(source.make_tile(tile, id).map_err(|e| format!("{e:#}")));
         });
         self.ahead = Some((tile, rx));
     }
 
     fn remember(&mut self, tile: Tile, made: Result<SlicedProtocol, String>) {
         if self.tiles.len() >= CACHE_TILES {
-            drop(self.tiles.remove(0));
+            let (old, _) = self.tiles.remove(0);
+            self.forget.push(old.id(self.nonce));
         }
         self.tiles.push((tile, made));
     }
@@ -196,7 +223,10 @@ impl WebPage {
             let hit = self.tiles.remove(i);
             self.tiles.push(hit);
         } else {
-            let made = self.source.make_tile(tile).map_err(|e| format!("{e:#}"));
+            let made = self
+                .source
+                .make_tile(tile, tile.id(self.nonce))
+                .map_err(|e| format!("{e:#}"));
             self.remember(tile, made);
         }
         &self.tiles.last().expect("直前に入れた").1
@@ -224,7 +254,8 @@ impl Source {
         }
     }
 
-    fn make_tile(&mut self, tile: Tile) -> Result<SlicedProtocol> {
+    /// `id`はKitty方式で送る時の画像の番号（捨てる時に端末から消せるよう、こちらで決める）。
+    fn make_tile(&mut self, tile: Tile, id: u32) -> Result<SlicedProtocol> {
         let scale = self.scale(tile.cols);
         let (y0, y1, out_w, out_h, rows) = scale.tile(tile.index, tile.rows);
         if rows == 0 {
@@ -232,13 +263,12 @@ impl Source {
         }
         let image = self.crop(y0, y1)?;
         let image = image.resize_exact(out_w, out_h, FilterType::Triangle);
-        SlicedProtocol::new_with_resize(
-            graphics::picker(),
-            image,
-            Size::new(tile.cols, rows),
-            Resize::Fit(None),
-        )
-        .map_err(|e| anyhow!("画像にできません: {e}"))
+        let size = Size::new(tile.cols, rows);
+        if let Some(kitty) = graphics::kitty_with_id(image.clone(), size, id) {
+            return kitty.map(SlicedProtocol::Kitty);
+        }
+        SlicedProtocol::new_with_resize(graphics::picker(), image, size, Resize::Fit(None))
+            .map_err(|e| anyhow!("画像にできません: {e}"))
     }
 
     /// 元の画像の`y0`〜`y1`画素の帯を切り出す（PNGの境目をまたいでもよい）。

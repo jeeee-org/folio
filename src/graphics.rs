@@ -82,6 +82,61 @@ pub(crate) fn picker() -> &'static Picker {
     PICKER.get_or_init(Picker::halfblocks)
 }
 
+/// Kitty方式で描く端末なら、番号`id`を付けて送る形にする（そうでなければ`None`）。
+/// 番号を決めておくと、要らなくなった時に`forget_kitty_images`で端末から消せる。
+/// `image`は`size`（桁・行）にちょうど収まる大きさにしてあること。
+pub(crate) fn kitty_with_id(
+    image: DynamicImage,
+    size: Size,
+    id: u32,
+) -> Option<Result<ratatui_image::protocol::kitty::Kitty>> {
+    let p = picker();
+    if p.protocol_type() != ProtocolType::Kitty {
+        return None;
+    }
+    let compress = p
+        .capabilities()
+        .contains(&ratatui_image::picker::Capability::KittyCompression);
+    Some(
+        ratatui_image::protocol::kitty::Kitty::new(image, size, id, p.tmux_detected(), compress)
+            .map_err(|e| anyhow!("画像にできません: {e}")),
+    )
+}
+
+/// Kitty方式で送った画像`ids`を、端末から消す（端末が覚えておける量には限りがある）。
+pub(crate) fn forget_kitty_images(ids: &[u32]) {
+    use std::io::Write;
+    if ids.is_empty() || picker().protocol_type() != ProtocolType::Kitty {
+        return;
+    }
+    let out = forget_sequence(ids, picker().tmux_detected());
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
+}
+
+/// 画像`ids`を端末から消す命令（Kitty方式）。tmuxの中なら外の端末へ包んで送る。
+fn forget_sequence(ids: &[u32], tmux: bool) -> String {
+    let (start, esc, end) = if tmux {
+        ("\x1bPtmux;", "\x1b\x1b", "\x1b\\")
+    } else {
+        ("", "\x1b", "")
+    };
+    ids.iter()
+        // q=2: 返事をさせない（返事がキーの入力に混ざる）
+        .map(|id| format!("{start}{esc}_Ga=d,d=I,i={id},q=2{esc}\\{end}"))
+        .collect()
+}
+
+/// 画像の番号の元になる、起動ごと・呼ぶごとに違う数。
+pub(crate) fn fresh_nonce() -> u32 {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    RandomState::new().hash_one(n) as u32
+}
+
 /// 端末の1文字の大きさ（画素。幅・高さ）。
 pub(crate) fn font_size() -> (u16, u16) {
     let f = picker().font_size();
@@ -857,6 +912,20 @@ fn run_poppler(command: &mut Command, name: &str) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn forget_deletes_each_image_quietly() {
+        assert_eq!(
+            forget_sequence(&[7, 12], false),
+            "\x1b_Ga=d,d=I,i=7,q=2\x1b\\\x1b_Ga=d,d=I,i=12,q=2\x1b\\"
+        );
+        assert_eq!(
+            forget_sequence(&[7], true),
+            "\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=7,q=2\x1b\x1b\\\x1b\\"
+        );
+        assert_eq!(forget_sequence(&[], false), "");
+    }
+
     use super::*;
 
     #[test]

@@ -83,7 +83,9 @@ impl Kind {
 }
 
 /// HTMLの拡大率（%）の段階。ブラウザの拡大縮小と同じ並び。
-const ZOOMS: [u16; 13] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+const ZOOMS: [u16; 15] = [
+    25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300,
+];
 
 /// いまのHTMLの拡大率（%）。folioを閉じるまで、全画面とプレビューに効く。
 static HTML_ZOOM: AtomicU16 = AtomicU16::new(100);
@@ -643,7 +645,8 @@ mod tests {
         assert_eq!(zoomed(100, 1), 110);
         assert_eq!(zoomed(100, -1), 90);
         assert_eq!(zoomed(300, 1), 300);
-        assert_eq!(zoomed(50, -1), 50);
+        assert_eq!(zoomed(50, -1), 33);
+        assert_eq!(zoomed(25, -1), 25);
         assert_eq!(zoomed(175, 0), 100);
     }
 
