@@ -137,6 +137,19 @@ pub(crate) fn fresh_nonce() -> u32 {
     RandomState::new().hash_one(n) as u32
 }
 
+/// いまの端末の1文字の大きさ（画素。幅・高さ）。起動時に問い合わせた値（`font_size`）は、
+/// Ghosttyの`Ctrl-+`・`Ctrl--`で文字の大きさを変えたり、倍率の違う画面へ窓を移したりすると
+/// 古くなる。古い値で作った画像は端末が縦横比を保って枠に収めるので、上下に黒い帯が出る。
+/// なので端末の大きさ（画素）を毎回尋ね、答えが無ければ起動時の値を使う。
+pub(crate) fn cell_pixels() -> (u16, u16) {
+    match ratatui::crossterm::terminal::window_size() {
+        Ok(w) if w.width > 0 && w.height > 0 && w.columns > 0 && w.rows > 0 => {
+            (w.width / w.columns, w.height / w.rows)
+        }
+        _ => font_size(),
+    }
+}
+
 /// 端末の1文字の大きさ（画素。幅・高さ）。
 pub(crate) fn font_size() -> (u16, u16) {
     let f = picker().font_size();

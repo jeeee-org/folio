@@ -64,12 +64,13 @@ struct Source {
     decoded: Vec<(usize, DynamicImage)>,
 }
 
-/// 表示欄の幅`cols`・高さ`rows`で区切った`index`番目のタイル。
+/// 表示欄の幅`cols`・高さ`rows`で区切った`index`番目のタイル。`font`は作った時の1文字の大きさ（画素）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Tile {
     cols: u16,
     rows: u16,
     index: usize,
+    font: (u16, u16),
 }
 
 impl Tile {
@@ -140,10 +141,12 @@ impl WebPage {
         let tile_rows = usize::from(area.height);
         let first = top / tile_rows;
         let count = self.rows(area.width).div_ceil(tile_rows);
+        let font = graphics::cell_pixels();
         let tile = |index| Tile {
             cols: area.width,
             rows: area.height,
             index,
+            font,
         };
         for index in [first, first + 1] {
             if index >= count {
@@ -245,7 +248,10 @@ impl Source {
     }
 
     fn scale(&self, cols: u16) -> Scale {
-        let font = graphics::font_size();
+        self.scale_with(cols, graphics::cell_pixels())
+    }
+
+    fn scale_with(&self, cols: u16, font: (u16, u16)) -> Scale {
         Scale {
             width: self.width,
             height: self.height,
@@ -256,7 +262,7 @@ impl Source {
 
     /// `id`はKitty方式で送る時の画像の番号（捨てる時に端末から消せるよう、こちらで決める）。
     fn make_tile(&mut self, tile: Tile, id: u32) -> Result<SlicedProtocol> {
-        let scale = self.scale(tile.cols);
+        let scale = self.scale_with(tile.cols, tile.font);
         let (y0, y1, out_w, out_h, rows) = scale.tile(tile.index, tile.rows);
         if rows == 0 {
             bail!("ページの外です");
