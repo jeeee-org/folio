@@ -87,6 +87,11 @@ impl WebPage {
         })
     }
 
+    /// 撮った画像の高さ（画素）。
+    pub fn height(&self) -> usize {
+        self.source.height as usize
+    }
+
     /// 幅`cols`桁で出した時の行数。
     pub fn rows(&self, cols: u16) -> usize {
         self.source.scale(cols).rows()
@@ -373,6 +378,9 @@ impl Keys {
             KeyCode::Char('G') | KeyCode::End => Step::Bottom,
             KeyCode::Char('i') => return Some(Err(Exit::ToText)),
             KeyCode::Char('e') => return Some(Err(Exit::Edit)),
+            KeyCode::Char('+' | '=') => return Some(Err(Exit::Zoom(1))),
+            KeyCode::Char('-') => return Some(Err(Exit::Zoom(-1))),
+            KeyCode::Char('0') => return Some(Err(Exit::Zoom(0))),
             KeyCode::Char('q') | KeyCode::Esc => return Some(Err(Exit::Quit)),
             _ => return None,
         }))
@@ -490,13 +498,22 @@ fn draw_status(
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
     let left = match message {
         Some(m) => format!(" {m}"),
-        None => format!(
-            " {name}  {}  {}",
-            position(top, height, total),
-            graphics::protocol_name()
-        ),
+        None => {
+            let zoom = crate::convert::html_zoom();
+            let zoom = if zoom == 100 {
+                String::new()
+            } else {
+                format!("  拡大{zoom}%")
+            };
+            format!(
+                " {name}  {}{zoom}  {}",
+                position(top, height, total),
+                graphics::protocol_name()
+            )
+        }
     };
-    let right = "j/k:スクロール  Space/b:1画面  gg/G:先頭/末尾  i:ソース  e:編集  q:終了 ";
+    let right =
+        "j/k:スクロール  Space/b:1画面  gg/G:先頭/末尾  +/-:拡大縮小  i:ソース  e:編集  q:終了 ";
     let gap = (status.width as usize).saturating_sub(left.width() + right.width());
     let line = Line::from(vec![
         Span::raw(left),
@@ -590,6 +607,13 @@ mod tests {
         assert_eq!(press(&mut k, ' '), Some(Ok(Step::Screen(1, false))));
         assert_eq!(press(&mut k, 'i'), Some(Err(Exit::ToText)));
         assert_eq!(press(&mut k, 'e'), Some(Err(Exit::Edit)));
+        assert_eq!(press(&mut k, '+'), Some(Err(Exit::Zoom(1))));
+        assert_eq!(press(&mut k, '-'), Some(Err(Exit::Zoom(-1))));
+        assert_eq!(press(&mut k, '0'), Some(Err(Exit::Zoom(0))));
+        // 回数の途中の0は回数
+        assert_eq!(press(&mut k, '1'), None);
+        assert_eq!(press(&mut k, '0'), None);
+        assert_eq!(press(&mut k, 'j'), Some(Ok(Step::Rows(10))));
         assert_eq!(press(&mut k, 'q'), Some(Err(Exit::Quit)));
     }
 

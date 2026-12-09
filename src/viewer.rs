@@ -204,6 +204,41 @@ fn view_pages(
                     let app = text_app(&mut text, path, format, config)?;
                     app.reload(); // 外で書き換えられていれば読み直す
                 }
+                pageview::Exit::Zoom(step) => {
+                    let before = convert::html_zoom();
+                    if !convert::zoom_html(step) {
+                        notice = Some(if step > 0 {
+                            "これ以上大きくできません".into()
+                        } else if step < 0 {
+                            "これ以上小さくできません".into()
+                        } else {
+                            "等倍です".into()
+                        });
+                        continue;
+                    }
+                    // 組み直すと高さが変わるので、位置は全体に対する割合で保つ
+                    let ratio = *page as f64 / w.height().max(1) as f64;
+                    match pdf_for(terminal, path, format, config) {
+                        Ok(Some(now)) => {
+                            pdf = Some(now);
+                            web = None;
+                            if let Some(source) = &pdf
+                                && let Ok(w) = WebPage::open(source)
+                            {
+                                *page = (ratio * w.height() as f64) as usize;
+                                web = Some(w);
+                            }
+                        }
+                        // 撮り直しをやめたら、拡大率を戻して今のまま見せる
+                        Ok(None) => convert::set_html_zoom(before),
+                        Err(err) => {
+                            image_mode = false;
+                            let app = text_app(&mut text, path, format, config)?;
+                            app.reload();
+                            app.message = Some(format!("見た目を出せません: {err:#}"));
+                        }
+                    }
+                }
                 pageview::Exit::Edit => {
                     if let Err(message) = open_editor(terminal, path)? {
                         notice = Some(message);

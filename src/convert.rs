@@ -12,7 +12,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
@@ -58,8 +58,9 @@ const PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 pub enum Kind {
     /// PowerPoint（LibreOfficeで変換）
     Slides,
-    /// HTML（Chromeで画面の見た目を撮る）。`javascript`が偽ならスクリプトを止めて描く
-    Html { javascript: bool },
+    /// HTML（Chromeで画面の見た目を撮る）。`javascript`が偽ならスクリプトを止めて描く。
+    /// `zoom`は拡大率（%。ブラウザの拡大縮小と同じ）
+    Html { javascript: bool, zoom: u16 },
 }
 
 impl Kind {
@@ -78,6 +79,41 @@ impl Kind {
             Kind::Slides => "LibreOffice",
             Kind::Html { .. } => "Chrome",
         }
+    }
+}
+
+/// HTMLの拡大率（%）の段階。ブラウザの拡大縮小と同じ並び。
+const ZOOMS: [u16; 13] = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+
+/// いまのHTMLの拡大率（%）。folioを閉じるまで、全画面とプレビューに効く。
+static HTML_ZOOM: AtomicU16 = AtomicU16::new(100);
+
+pub fn html_zoom() -> u16 {
+    HTML_ZOOM.load(Ordering::Relaxed)
+}
+
+/// HTMLの拡大率を、`step`が正なら1段大きく、負なら1段小さく、0なら等倍にする。変わったら`true`。
+pub fn zoom_html(step: i32) -> bool {
+    let now = html_zoom();
+    let next = zoomed(now, step);
+    HTML_ZOOM.store(next, Ordering::Relaxed);
+    next != now
+}
+
+/// HTMLの拡大率を`zoom`（%）に戻す。
+pub fn set_html_zoom(zoom: u16) {
+    HTML_ZOOM.store(zoom, Ordering::Relaxed);
+}
+
+fn zoomed(now: u16, step: i32) -> u16 {
+    let at = ZOOMS
+        .iter()
+        .position(|&z| z >= now)
+        .unwrap_or(ZOOMS.len() - 1);
+    match step.signum() {
+        0 => 100,
+        1 => ZOOMS[(at + 1).min(ZOOMS.len() - 1)],
+        _ => ZOOMS[at.saturating_sub(1)],
     }
 }
 
@@ -120,8 +156,12 @@ fn output_path_in(cache: &Path, path: &Path, kind: Kind) -> Result<PathBuf> {
     // PowerPointは前からの変換結果をそのまま使えるよう、種類を混ぜない
     let extension = match kind {
         Kind::Slides => "pdf",
-        Kind::Html { javascript } => {
+        Kind::Html { javascript, zoom } => {
             ("html", javascript, chrome::WIDTH, chrome::SCALE).hash(&mut hasher);
+            // 等倍は拡大縮小を足す前と同じ場所（撮ったものを無駄にしない）
+            if zoom != 100 {
+                zoom.hash(&mut hasher);
+            }
             "web"
         }
     };
@@ -242,13 +282,12 @@ fn convert(
 
     let work = WorkDir::new(cache)?;
     let input = fs::canonicalize(path)?;
-    if let Kind::Html { javascript } = kind {
+    if let Kind::Html { javascript, zoom } = kind {
         let out = work.0.join("out");
         let deadline = Instant::now() + TIMEOUT;
         let profile = work.0.join("profile");
-        chrome::capture(
-            program, &profile, &input, &out, javascript, cancel, deadline,
-        )?;
+        let page = chrome::Page { javascript, zoom };
+        chrome::capture(program, &profile, &input, &out, page, cancel, deadline)?;
         fs::rename(&out, &pdf)?;
         return Ok(pdf);
     }
@@ -552,9 +591,11 @@ mod tests {
         let t = Temp::new("html");
         let cache = t.0.join("cache");
         let src = t.file("a.html", b"<!DOCTYPE html><p>x</p>");
-        let on = output_path_in(&cache, &src, Kind::Html { javascript: true }).unwrap();
-        let off = output_path_in(&cache, &src, Kind::Html { javascript: false }).unwrap();
+        let html = |javascript, zoom| Kind::Html { javascript, zoom };
+        let on = output_path_in(&cache, &src, html(true, 100)).unwrap();
+        let off = output_path_in(&cache, &src, html(false, 100)).unwrap();
         assert_ne!(on, off);
+        assert_ne!(output_path_in(&cache, &src, html(true, 150)).unwrap(), on);
         assert!(on.extension().is_some_and(|e| e == "web"));
         assert_ne!(output_path_in(&cache, &src, Kind::Slides).unwrap(), on);
     }
@@ -573,7 +614,11 @@ mod tests {
         );
         let src = t.file("a b.html", body.as_bytes());
         let height = |javascript| {
-            let dir = convert(&cache, &src, Kind::Html { javascript }, &browser, &GO).unwrap();
+            let kind = Kind::Html {
+                javascript,
+                zoom: 100,
+            };
+            let dir = convert(&cache, &src, kind, &browser, &GO).unwrap();
             chrome::segments(&dir)
                 .unwrap()
                 .iter()
@@ -591,6 +636,15 @@ mod tests {
                 .flatten()
                 .all(|e| !e.file_name().to_string_lossy().starts_with("work-"))
         );
+    }
+
+    #[test]
+    fn zoom_steps_like_a_browser() {
+        assert_eq!(zoomed(100, 1), 110);
+        assert_eq!(zoomed(100, -1), 90);
+        assert_eq!(zoomed(300, 1), 300);
+        assert_eq!(zoomed(50, -1), 50);
+        assert_eq!(zoomed(175, 0), 100);
     }
 
     #[test]

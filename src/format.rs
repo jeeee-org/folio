@@ -156,6 +156,7 @@ impl Format {
             Format::Slides => Some(Kind::Slides),
             Format::Html => Some(Kind::Html {
                 javascript: html_javascript,
+                zoom: crate::convert::html_zoom(),
             }),
             _ => None,
         }

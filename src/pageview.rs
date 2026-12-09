@@ -27,6 +27,8 @@ pub enum Exit {
     ToText,
     /// 元のファイルをエディタで開く（HTMLの見た目`webpage`だけ）
     Edit,
+    /// 拡大率を変える（HTMLの見た目`webpage`だけ。正なら大きく、負なら小さく、0なら等倍）
+    Zoom(i32),
 }
 
 /// ページの送り・戻し。

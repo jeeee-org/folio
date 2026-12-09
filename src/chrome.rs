@@ -23,7 +23,7 @@ pub const WIDTH: u32 = 1280;
 const VIEW_HEIGHT: u32 = 800;
 /// 1画素を何画素で撮るか。端末いっぱいに広げても文字がぼやけないよう、2倍の細かさで撮る。
 pub const SCALE: u32 = 2;
-/// 1枚のPNGに撮る高さ（CSSの画素）。
+/// 1枚のPNGに撮る高さ（等倍の時のCSSの画素）。
 const SEGMENT: u32 = 2048;
 /// 撮る高さの上限（CSSの画素）。これより長いページは先頭からここまで。
 const MAX_HEIGHT: u32 = 200_000;
@@ -32,17 +32,32 @@ const LOAD_WAIT: Duration = Duration::from_secs(15);
 /// 返事を待つ間に、止められたかを見る間隔。
 const TICK: Duration = Duration::from_millis(20);
 
+/// 撮り方。
+#[derive(Debug, Clone, Copy)]
+pub struct Page {
+    /// 偽ならスクリプトを止めて描く
+    pub javascript: bool,
+    /// 拡大率（%）。ブラウザの拡大縮小と同じく、画面の幅を`WIDTH`÷拡大率にして組み、
+    /// その分細かく撮る（撮った画像の幅はいつも`WIDTH`×`SCALE`）
+    pub zoom: u16,
+}
+
 /// `input`（HTML）を撮り、`out`のフォルダに`0000.png`から順に置く。
-/// `javascript`が偽ならスクリプトを止めて描く。`cancel`が立つか`deadline`を過ぎたらやめる。
+/// `cancel`が立つか`deadline`を過ぎたらやめる。
 pub fn capture(
     browser: &str,
     profile: &Path,
     input: &Path,
     out: &Path,
-    javascript: bool,
+    page: Page,
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Result<()> {
+    let zoom = f64::from(page.zoom.max(10)) / 100.0;
+    let width = (f64::from(WIDTH) / zoom).round() as u32;
+    let view_height = (f64::from(VIEW_HEIGHT) / zoom).round() as u32;
+    let segment = ((f64::from(SEGMENT) / zoom).round() as u32).max(1);
+    let scale = f64::from(SCALE) * zoom;
     let mut cdp = Cdp::start(browser, profile, cancel, deadline)?;
     let targets = cdp.call("Target.getTargets", json!({}), None)?;
     let target = targets["targetInfos"]
@@ -64,10 +79,10 @@ pub fn capture(
     cdp.call("Page.enable", json!({}), s)?;
     cdp.call(
         "Emulation.setDeviceMetricsOverride",
-        json!({ "width": WIDTH, "height": VIEW_HEIGHT, "deviceScaleFactor": SCALE, "mobile": false }),
+        json!({ "width": width, "height": view_height, "deviceScaleFactor": scale, "mobile": false }),
         s,
     )?;
-    if !javascript {
+    if !page.javascript {
         cdp.call(
             "Emulation.setScriptExecutionDisabled",
             json!({ "value": true }),
@@ -87,14 +102,14 @@ pub fn capture(
         .ceil()
         .clamp(1.0, f64::from(MAX_HEIGHT)) as u32;
     fs::create_dir_all(out)?;
-    for (i, y) in (0..height).step_by(SEGMENT as usize).enumerate() {
-        let h = SEGMENT.min(height - y);
+    for (i, y) in (0..height).step_by(segment as usize).enumerate() {
+        let h = segment.min(height - y);
         let shot = cdp.call(
             "Page.captureScreenshot",
             json!({
                 "format": "png",
                 "captureBeyondViewport": true,
-                "clip": { "x": 0, "y": y, "width": WIDTH, "height": h, "scale": 1 },
+                "clip": { "x": 0, "y": y, "width": width, "height": h, "scale": 1 },
             }),
             s,
         )?;
