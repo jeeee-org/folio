@@ -19,3 +19,7 @@
 - tmuxの中（ブロック文字）で: `folio view`のソース表示 → `i`で見た目 → `e`でvim → 閉じて見た目に戻る、が動いた。既定ではJavaScriptで足した行が出ず、`html_javascript = true`では出た。作業用フォルダは残らない。ファイラーのプレビューはソース。PATHにChromeが無いと全画面で「HTMLの見た目を出すにはGoogle ChromeかChromiumが要ります」とソースが出た。
 - `cargo install --path . --force`で0.10.0をこのPCに入れた。Ghosttyでの確認は利用者に頼む。
 - 気づき（今回の変更ではない）: tmuxの中で`FOLIO_GRAPHICS=sixel`にすると、ファイラーで`Enter`を押しても全画面が開かないように見える。PDFでも同じなので、NOTESの「tmuxの中で描き方を決め打ちすると問い合わせの返事を取り合う」件と見ている。
+
+## リモートへの入れ替え（同日）
+- 利用者の頼みで、リモートのLinuxの`folio`を0.9.2から0.10.0へ入れ替えた（muslで静的ビルド→別名で送りハッシュを照合→`mv`）。先で`folio --version`が0.10.0。
+- 先にはChromeもChromiumも無い。なのでHTMLは今までどおり色付きのソースで出る（`folio render`で確認）。見た目で出すには先にChromeかChromiumを入れてもらう必要がある（入れるかは利用者の判断）。
