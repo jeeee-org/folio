@@ -26,6 +26,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use unicode_width::UnicodeWidthStr;
 
 use crate::graphics;
+use crate::kitty;
 use crate::pageview::Exit;
 
 /// 覚えておくタイルの数。端末も送った画像を覚えていて、溜まりすぎると古いものから捨てる
@@ -34,12 +35,20 @@ const CACHE_TILES: usize = 3;
 /// 読み込んでおくPNGの数。
 const CACHE_SEGMENTS: usize = 3;
 
+/// 作ったタイル。
+enum Drawn {
+    /// Kitty方式（枠を指定して送る）
+    Kitty(kitty::Placement),
+    /// ほかの描き方（欄の画素ちょうどにして`ratatui-image`で送る）
+    Sliced(SlicedProtocol),
+}
+
 /// 撮ったHTMLの見た目。
 pub struct WebPage {
     source: Source,
-    tiles: Vec<(Tile, Result<SlicedProtocol, String>)>,
+    tiles: Vec<(Tile, Result<Drawn, String>)>,
     /// 裏で先に作っているタイル
-    ahead: Option<(Tile, Receiver<Result<SlicedProtocol, String>>)>,
+    ahead: Option<(Tile, Receiver<Result<Drawn, String>>)>,
     /// Kitty方式で送る画像の番号の元（このページで1つ）
     nonce: u32,
     /// 捨てたので端末から消す画像の番号
@@ -138,9 +147,9 @@ impl WebPage {
             return;
         }
         graphics::forget_kitty_images(&std::mem::take(&mut self.forget));
-        let tile_rows = usize::from(area.height);
-        let first = top / tile_rows;
-        let count = self.rows(area.width).div_ceil(tile_rows);
+        let stride = usize::from(area.height);
+        let first = top / stride;
+        let count = self.rows(area.width).div_ceil(stride);
         let font = graphics::cell_pixels();
         let tile = |index| Tile {
             cols: area.width,
@@ -148,13 +157,17 @@ impl WebPage {
             index,
             font,
         };
-        for index in [first, first + 1] {
-            if index >= count {
-                break;
-            }
-            let y = (index * tile_rows) as i64 - top as i64;
+        // Kitty方式は1枚で画面を覆う（2画面分の高さ）。ほかは画面の高さずつ2枚を並べる
+        let kitty = graphics::kitty_tmux().is_some();
+        let shown = if kitty { 1 } else { 2 };
+        for index in (first..first + shown).take_while(|&i| i < count) {
+            let y = (index * stride) as i64 - top as i64;
             match self.tile(tile(index)) {
-                Ok(protocol) => {
+                Ok(Drawn::Kitty(placement)) => {
+                    let skip = (-y).clamp(0, i64::from(u16::MAX)) as u16;
+                    placement.render(area, frame.buffer_mut(), skip);
+                }
+                Ok(Drawn::Sliced(protocol)) => {
                     let position = SignedPosition {
                         x: 0,
                         y: y.clamp(-i64::from(i16::MAX), i64::from(i16::MAX)) as i16,
@@ -168,7 +181,7 @@ impl WebPage {
                 }
             }
         }
-        let next = [Some(first + 2), first.checked_sub(1)]
+        let next = [Some(first + shown), first.checked_sub(1)]
             .into_iter()
             .flatten()
             .filter(|&i| i < count)
@@ -203,7 +216,7 @@ impl WebPage {
         self.ahead = Some((tile, rx));
     }
 
-    fn remember(&mut self, tile: Tile, made: Result<SlicedProtocol, String>) {
+    fn remember(&mut self, tile: Tile, made: Result<Drawn, String>) {
         if self.tiles.len() >= CACHE_TILES {
             let (old, _) = self.tiles.remove(0);
             self.forget.push(old.id(self.nonce));
@@ -211,7 +224,7 @@ impl WebPage {
         self.tiles.push((tile, made));
     }
 
-    fn tile(&mut self, tile: Tile) -> &Result<SlicedProtocol, String> {
+    fn tile(&mut self, tile: Tile) -> &Result<Drawn, String> {
         // 裏で作っているのがこれなら、出来るのを待って受け取る
         if let Some((t, rx)) = &self.ahead
             && *t == tile
@@ -261,19 +274,34 @@ impl Source {
     }
 
     /// `id`はKitty方式で送る時の画像の番号（捨てる時に端末から消せるよう、こちらで決める）。
-    fn make_tile(&mut self, tile: Tile, id: u32) -> Result<SlicedProtocol> {
+    fn make_tile(&mut self, tile: Tile, id: u32) -> Result<Drawn> {
         let scale = self.scale_with(tile.cols, tile.font);
-        let (y0, y1, out_w, out_h, rows) = scale.tile(tile.index, tile.rows);
+        let kitty = graphics::kitty_tmux();
+        // Kitty方式は2画面分、ほかは1画面分
+        let span = if kitty.is_some() {
+            tile.rows.saturating_mul(2)
+        } else {
+            tile.rows
+        };
+        let (y0, y1, rows) = scale.band(tile.index, tile.rows, span);
         if rows == 0 {
             bail!("ページの外です");
         }
         let image = self.crop(y0, y1)?;
-        let image = image.resize_exact(out_w, out_h, FilterType::Triangle);
-        let size = Size::new(tile.cols, rows);
-        if let Some(kitty) = graphics::kitty_with_id(image.clone(), size, id) {
-            return kitty.map(SlicedProtocol::Kitty);
+        let box_w = u32::from(tile.cols) * u32::from(tile.font.0);
+        let box_h = u32::from(rows) * u32::from(tile.font.1);
+        if let Some(tmux) = kitty {
+            // 元の細かさのまま（欄より細かければ欄の画素まで縮めて）送り、広げるのは端末に任せる。
+            // 縦横比は枠と同じにする
+            let w = self.width.min(box_w).max(1);
+            let h = ((f64::from(w) * f64::from(box_h) / f64::from(box_w)).round() as u32).max(1);
+            let image = image.resize_exact(w, h, FilterType::Triangle);
+            return kitty::Placement::new(&image, tile.cols, rows, id, tmux).map(Drawn::Kitty);
         }
+        let image = image.resize_exact(box_w, box_h, FilterType::Triangle);
+        let size = Size::new(tile.cols, rows);
         SlicedProtocol::new_with_resize(graphics::picker(), image, size, Resize::Fit(None))
+            .map(Drawn::Sliced)
             .map_err(|e| anyhow!("画像にできません: {e}"))
     }
 
@@ -344,20 +372,18 @@ impl Scale {
         (row as f64 * self.px_per_row()).floor() as usize
     }
 
-    /// `index`番目のタイル（高さ`rows`行）の、元の画像の帯（`y0`〜`y1`）と、出す画素の大きさ・行数。
-    fn tile(self, index: usize, rows: u16) -> (u32, u32, u32, u32, u16) {
+    /// `index`番目のタイル（`stride`行ごとに始まり、`span`行の高さ）の、元の画像の帯（`y0`〜`y1`）と行数。
+    /// ページの終わりにかかるタイルは短い。ページの外なら行数は0。
+    fn band(self, index: usize, stride: u16, span: u16) -> (u32, u32, u16) {
         let ppr = self.px_per_row();
-        let first = index * usize::from(rows);
-        let here = (self.rows().saturating_sub(first)).min(usize::from(rows));
+        let first = index * usize::from(stride);
+        let here = (self.rows().saturating_sub(first)).min(usize::from(span));
         if here == 0 {
-            return (0, 0, 0, 0, 0);
+            return (0, 0, 0);
         }
-        let y0 = ((first as f64 * ppr).floor() as u32).min(self.height - 1);
-        let y1 = (((first + here) as f64 * ppr).ceil() as u32).clamp(y0 + 1, self.height);
-        let out_w = u32::from(self.cols) * self.font.0;
-        let out_h = ((f64::from(y1 - y0) / ppr * f64::from(self.font.1)).round() as u32)
-            .clamp(1, here as u32 * self.font.1);
-        (y0, y1, out_w, out_h, here as u16)
+        let y0 = ((first as f64 * ppr).round() as u32).min(self.height - 1);
+        let y1 = (((first + here) as f64 * ppr).round() as u32).clamp(y0 + 1, self.height);
+        (y0, y1, here as u16)
     }
 }
 
@@ -600,24 +626,24 @@ mod tests {
     }
 
     #[test]
-    fn tiles_cover_the_image_without_gaps() {
+    fn bands_cover_the_image_without_gaps() {
         let s = scale(100);
         let rows = 30;
-        let mut covered = 0;
-        let mut index = 0;
+        let (mut covered, mut index) = (0, 0);
         loop {
-            let (y0, y1, w, h, here) = s.tile(index, rows);
+            let (y0, y1, here) = s.band(index, rows, rows);
             if here == 0 {
                 break;
             }
-            assert!(y0 <= covered && y1 > covered, "{index}: {y0}..{y1}");
-            assert_eq!(w, 1000);
-            assert!(h <= u32::from(here) * 20);
+            // 隣のタイルとちょうどつながる
+            assert_eq!(y0, covered, "{index}");
             covered = y1;
             index += 1;
         }
         assert_eq!(covered, 10000);
         assert_eq!(index, s.rows().div_ceil(usize::from(rows)));
+        // 2画面分の高さのタイルは、次のタイルの終わりまで届く
+        assert_eq!(s.band(0, rows, rows * 2).1, s.band(1, rows, rows).1);
     }
 
     #[test]

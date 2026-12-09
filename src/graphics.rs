@@ -82,25 +82,9 @@ pub(crate) fn picker() -> &'static Picker {
     PICKER.get_or_init(Picker::halfblocks)
 }
 
-/// Kitty方式で描く端末なら、番号`id`を付けて送る形にする（そうでなければ`None`）。
-/// 番号を決めておくと、要らなくなった時に`forget_kitty_images`で端末から消せる。
-/// `image`は`size`（桁・行）にちょうど収まる大きさにしてあること。
-pub(crate) fn kitty_with_id(
-    image: DynamicImage,
-    size: Size,
-    id: u32,
-) -> Option<Result<ratatui_image::protocol::kitty::Kitty>> {
-    let p = picker();
-    if p.protocol_type() != ProtocolType::Kitty {
-        return None;
-    }
-    let compress = p
-        .capabilities()
-        .contains(&ratatui_image::picker::Capability::KittyCompression);
-    Some(
-        ratatui_image::protocol::kitty::Kitty::new(image, size, id, p.tmux_detected(), compress)
-            .map_err(|e| anyhow!("画像にできません: {e}")),
-    )
+/// Kitty方式で描く端末なら、tmuxの中か（そうでなければ`None`）。
+pub(crate) fn kitty_tmux() -> Option<bool> {
+    (picker().protocol_type() == ProtocolType::Kitty).then(|| picker().tmux_detected())
 }
 
 /// Kitty方式で送った画像`ids`を、端末から消す（端末が覚えておける量には限りがある）。

@@ -17,6 +17,7 @@ pub mod format;
 pub mod graphics;
 pub mod highlight;
 pub mod history;
+pub mod kitty;
 pub mod pageview;
 pub mod pdf;
 pub mod practice;
