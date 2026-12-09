@@ -30,6 +30,7 @@ use crate::pageview;
 use crate::render::{self, Options, Rendered, Theme};
 use crate::search::{self, Match};
 use crate::select::{self, Dragger, Selection};
+use crate::webpage::{self, WebPage};
 
 /// 折り返し幅の右に空けておく桁数（ぶら下げ句読点の逃げ場）。
 const HANG_RESERVE: u16 = 2;
@@ -113,7 +114,8 @@ pub fn view_in(
     view_in_at(terminal, path, config, format, &mut 0)
 }
 
-/// `view_in`と同じ。PDF・PowerPoint・HTMLは`page`（0始まり）のページから開き、閉じた時のページを`page`に返す。
+/// `view_in`と同じ。PDF・PowerPointは`page`（0始まり）のページから開き、閉じた時のページを`page`に返す。
+/// HTMLの見た目は`page`を上端の位置（撮った画像の画素）として使う。
 pub fn view_in_at(
     terminal: &mut DefaultTerminal,
     path: &Path,
@@ -139,20 +141,13 @@ pub fn view_in_at(
 /// 画像ファイルを見た目で出す。
 fn view_image(terminal: &mut DefaultTerminal, path: &Path) -> Result<()> {
     let mut visual = Visual::open(path, Format::Image)?;
-    pageview::run(
-        terminal,
-        &mut visual,
-        &display_name(path),
-        &mut 0,
-        false,
-        None,
-    )?;
+    pageview::run(terminal, &mut visual, &display_name(path), &mut 0, None)?;
     Ok(())
 }
 
 /// PDF・PowerPoint・HTMLを、描ける端末では見た目で、描けなければ文字で出す。`i`で行き来し、
-/// ページは引き継ぐ。PowerPointとHTMLは先にPDFへ変換する。HTMLの文字の表示はソースで、
-/// 変換できない時もソースを出す。
+/// ページは引き継ぐ。PowerPointは先にPDFへ変換する。HTMLはChromeで撮った縦に続く1枚を
+/// スクロールして出し（`webpage`）、文字の表示はソースで、撮れない時もソースを出す。
 fn view_pages(
     terminal: &mut DefaultTerminal,
     path: &Path,
@@ -177,6 +172,7 @@ fn view_pages(
         }
     }
     let mut visual = None;
+    let mut web: Option<WebPage> = None;
     let mut text: Option<App> = None;
     if !image_mode {
         let app = text_app(&mut text, path, format, config)?;
@@ -186,44 +182,37 @@ fn view_pages(
         }
     }
     loop {
-        if image_mode {
-            if visual.is_none() {
-                let source = pdf.as_ref().expect("見た目の表示の前に変換してある");
-                match Visual::open(source, Format::Pdf) {
-                    Ok(v) => visual = Some(v),
+        if image_mode && html {
+            if web.is_none() {
+                let source = pdf.as_ref().expect("見た目の表示の前に撮ってある");
+                match WebPage::open(source) {
+                    Ok(w) => web = Some(w),
                     Err(err) => {
-                        // 見た目を出せなければ文字の表示へ（理由はステータス行に）
                         image_mode = false;
                         let app = text_app(&mut text, path, format, config)?;
                         app.message = Some(format!("見た目を出せません: {err:#}"));
-                        if !html {
-                            app.jump_page = Some(*page);
-                        }
                         continue;
                     }
                 }
             }
-            let v = visual.as_mut().expect("直前に開いた");
-            match pageview::run(terminal, v, &display_name(path), page, html, notice.take())? {
+            let w = web.as_mut().expect("直前に開いた");
+            let exit = webpage::run(terminal, w, &display_name(path), page, notice.take())?;
+            match exit {
                 pageview::Exit::Quit => return Ok(()),
                 pageview::Exit::ToText => {
                     image_mode = false;
                     let app = text_app(&mut text, path, format, config)?;
-                    if html {
-                        app.reload(); // 外で書き換えられていれば読み直す
-                    } else {
-                        app.jump_page = Some(*page);
-                    }
+                    app.reload(); // 外で書き換えられていれば読み直す
                 }
                 pageview::Exit::Edit => {
                     if let Err(message) = open_editor(terminal, path)? {
                         notice = Some(message);
                     }
-                    // 書き換えていれば変換し直す（ページは保つ）
+                    // 書き換えていれば撮り直す（位置は保つ）
                     match pdf_for(terminal, path, format, config) {
                         Ok(Some(now)) if pdf.as_ref() != Some(&now) => {
                             pdf = Some(now);
-                            visual = None;
+                            web = None;
                         }
                         Ok(_) => {}
                         Err(err) => {
@@ -234,6 +223,30 @@ fn view_pages(
                         }
                     }
                 }
+            }
+        } else if image_mode {
+            if visual.is_none() {
+                let source = pdf.as_ref().expect("見た目の表示の前に変換してある");
+                match Visual::open(source, Format::Pdf) {
+                    Ok(v) => visual = Some(v),
+                    Err(err) => {
+                        // 見た目を出せなければ文字の表示へ（理由はステータス行に）
+                        image_mode = false;
+                        let app = text_app(&mut text, path, format, config)?;
+                        app.message = Some(format!("見た目を出せません: {err:#}"));
+                        app.jump_page = Some(*page);
+                        continue;
+                    }
+                }
+            }
+            let v = visual.as_mut().expect("直前に開いた");
+            match pageview::run(terminal, v, &display_name(path), page, notice.take())? {
+                pageview::Exit::ToText => {
+                    image_mode = false;
+                    let app = text_app(&mut text, path, format, config)?;
+                    app.jump_page = Some(*page);
+                }
+                _ => return Ok(()),
             }
         } else {
             let app = text_app(&mut text, path, format, config)?;
@@ -253,6 +266,7 @@ fn view_pages(
                     if pdf.as_ref() != Some(&now) {
                         pdf = Some(now);
                         visual = None;
+                        web = None;
                     }
                     image_mode = true;
                 }
@@ -270,7 +284,8 @@ fn view_pages(
     }
 }
 
-/// 見た目を出すPDF。PowerPoint・HTMLなら変換し、待つ間は知らせを出す（`q`でやめると`None`）。
+/// 見た目を出すもの（PDF、HTMLなら撮った画像のフォルダ）。PowerPoint・HTMLなら変換し、
+/// 待つ間は知らせを出す（`q`でやめると`None`）。
 fn pdf_for(
     terminal: &mut DefaultTerminal,
     path: &Path,
@@ -280,7 +295,7 @@ fn pdf_for(
     let Some(kind) = format.conversion(config.view.html_javascript) else {
         return Ok(Some(path.to_path_buf()));
     };
-    let pdf = convert::pdf_path(path, kind)?;
+    let pdf = convert::output_path(path, kind)?;
     if pdf.exists() {
         return Ok(Some(pdf));
     }

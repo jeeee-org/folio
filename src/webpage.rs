@@ -1,0 +1,602 @@
+//! HTMLの見た目（Chromeで撮った、縦に続く1枚）を、ブラウザのようにスクロールして出す。
+//! 撮った画像は縦に分かれたPNG（`chrome::segments`）。表示欄の幅に合わせて縮め、欄の高さごとの
+//! 区切り（タイル）にして描き、見えている行だけを出す。位置は元の画像の画素で持つ
+//! （欄の大きさが変わっても、同じところを見ていられるように）。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use image::DynamicImage;
+use image::imageops::FilterType;
+use ratatui::DefaultTerminal;
+use ratatui::Frame;
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Constraint, Layout, Rect, Size};
+use ratatui::style::{Color, Style, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui_image::Resize;
+use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
+use unicode_width::UnicodeWidthStr;
+
+use crate::graphics;
+use crate::pageview::Exit;
+
+/// 覚えておくタイルの数。
+const CACHE_TILES: usize = 8;
+/// 読み込んでおくPNGの数。
+const CACHE_SEGMENTS: usize = 3;
+
+/// 撮ったHTMLの見た目。
+pub struct WebPage {
+    source: Source,
+    tiles: Vec<(Tile, Result<SlicedProtocol, String>)>,
+    /// 裏で先に作っているタイル
+    ahead: Option<(Tile, Receiver<Result<SlicedProtocol, String>>)>,
+}
+
+/// 撮った画像（上から順のPNG）と、読み込んだもの。
+struct Source {
+    /// 上から順のPNGと、その高さ（画素）
+    segments: Arc<Vec<(PathBuf, u32)>>,
+    /// 幅（画素）
+    width: u32,
+    /// 全体の高さ（画素）
+    height: u32,
+    decoded: Vec<(usize, DynamicImage)>,
+}
+
+/// 表示欄の幅`cols`・高さ`rows`で区切った`index`番目のタイル。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tile {
+    cols: u16,
+    rows: u16,
+    index: usize,
+}
+
+impl WebPage {
+    /// 撮った画像のフォルダを開く（大きさだけを先に読む）。
+    pub fn open(dir: &Path) -> Result<Self> {
+        let mut segments = Vec::new();
+        let mut width = 0;
+        for path in crate::chrome::segments(dir)? {
+            let (w, h) = image::image_dimensions(&path)
+                .with_context(|| format!("{}を読めません", path.display()))?;
+            width = width.max(w);
+            segments.push((path, h));
+        }
+        let height = segments.iter().map(|(_, h)| h).sum();
+        if width == 0 || height == 0 {
+            bail!("撮った画像が空です");
+        }
+        Ok(Self {
+            source: Source {
+                segments: Arc::new(segments),
+                width,
+                height,
+                decoded: Vec::new(),
+            },
+            tiles: Vec::new(),
+            ahead: None,
+        })
+    }
+
+    /// 幅`cols`桁で出した時の行数。
+    pub fn rows(&self, cols: u16) -> usize {
+        self.source.scale(cols).rows()
+    }
+
+    /// 元の画像の`px`画素目が、幅`cols`桁で何行目か。
+    pub fn row_of(&self, px: usize, cols: u16) -> usize {
+        self.source.scale(cols).row_of(px)
+    }
+
+    /// 幅`cols`桁での`row`行目が、元の画像の何画素目か。
+    pub fn px_of(&self, row: usize, cols: u16) -> usize {
+        self.source.scale(cols).px_of(row)
+    }
+
+    /// `area`に、上端を`top`行目にして描く。描いた後、すぐ下（無ければ上）のタイルを裏で作っておく。
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, top: usize) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let tile_rows = usize::from(area.height);
+        let first = top / tile_rows;
+        let count = self.rows(area.width).div_ceil(tile_rows);
+        let tile = |index| Tile {
+            cols: area.width,
+            rows: area.height,
+            index,
+        };
+        for index in [first, first + 1] {
+            if index >= count {
+                break;
+            }
+            let y = (index * tile_rows) as i64 - top as i64;
+            match self.tile(tile(index)) {
+                Ok(protocol) => {
+                    let position = SignedPosition {
+                        x: 0,
+                        y: y.clamp(-i64::from(i16::MAX), i64::from(i16::MAX)) as i16,
+                    };
+                    frame.render_widget(SlicedImage::new(protocol, position), area);
+                }
+                Err(e) => {
+                    let row = area.y + y.max(0) as u16;
+                    let at = Rect::new(area.x, row, area.width, 1);
+                    frame.render_widget(Paragraph::new(Line::from(e.clone()).red()), at);
+                }
+            }
+        }
+        let next = [Some(first + 2), first.checked_sub(1)]
+            .into_iter()
+            .flatten()
+            .filter(|&i| i < count)
+            .map(tile)
+            .find(|&t| !self.tiles.iter().any(|(c, _)| *c == t));
+        if let Some(next) = next {
+            self.make_ahead(next);
+        }
+    }
+
+    /// `tile`を裏で作り始める（作っている途中のものがあれば、それが終わるまで待つ）。
+    fn make_ahead(&mut self, tile: Tile) {
+        if let Some((_, rx)) = &self.ahead {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(made) => {
+                    let (done, _) = self.ahead.take().expect("直前に見た");
+                    self.remember(done, made);
+                }
+                Err(TryRecvError::Disconnected) => self.ahead = None,
+            }
+        }
+        if self.tiles.iter().any(|(t, _)| *t == tile) {
+            return;
+        }
+        let mut source = self.source.fresh();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(source.make_tile(tile).map_err(|e| format!("{e:#}")));
+        });
+        self.ahead = Some((tile, rx));
+    }
+
+    fn remember(&mut self, tile: Tile, made: Result<SlicedProtocol, String>) {
+        if self.tiles.len() >= CACHE_TILES {
+            drop(self.tiles.remove(0));
+        }
+        self.tiles.push((tile, made));
+    }
+
+    fn tile(&mut self, tile: Tile) -> &Result<SlicedProtocol, String> {
+        // 裏で作っているのがこれなら、出来るのを待って受け取る
+        if let Some((t, rx)) = &self.ahead
+            && *t == tile
+        {
+            let made = rx
+                .recv()
+                .unwrap_or_else(|_| Err("タイルを作れませんでした".into()));
+            self.ahead = None;
+            self.remember(tile, made);
+        }
+        if let Some(i) = self.tiles.iter().position(|(t, _)| *t == tile) {
+            let hit = self.tiles.remove(i);
+            self.tiles.push(hit);
+        } else {
+            let made = self.source.make_tile(tile).map_err(|e| format!("{e:#}"));
+            self.remember(tile, made);
+        }
+        &self.tiles.last().expect("直前に入れた").1
+    }
+}
+
+impl Source {
+    /// 読み込んだものを持たない写し（裏で使う）。
+    fn fresh(&self) -> Self {
+        Self {
+            segments: Arc::clone(&self.segments),
+            width: self.width,
+            height: self.height,
+            decoded: Vec::new(),
+        }
+    }
+
+    fn scale(&self, cols: u16) -> Scale {
+        let font = graphics::font_size();
+        Scale {
+            width: self.width,
+            height: self.height,
+            cols,
+            font: (u32::from(font.0), u32::from(font.1)),
+        }
+    }
+
+    fn make_tile(&mut self, tile: Tile) -> Result<SlicedProtocol> {
+        let scale = self.scale(tile.cols);
+        let (y0, y1, out_w, out_h, rows) = scale.tile(tile.index, tile.rows);
+        if rows == 0 {
+            bail!("ページの外です");
+        }
+        let image = self.crop(y0, y1)?;
+        let image = image.resize_exact(out_w, out_h, FilterType::Triangle);
+        SlicedProtocol::new_with_resize(
+            graphics::picker(),
+            image,
+            Size::new(tile.cols, rows),
+            Resize::Fit(None),
+        )
+        .map_err(|e| anyhow!("画像にできません: {e}"))
+    }
+
+    /// 元の画像の`y0`〜`y1`画素の帯を切り出す（PNGの境目をまたいでもよい）。
+    fn crop(&mut self, y0: u32, y1: u32) -> Result<DynamicImage> {
+        let mut out = image::RgbaImage::new(self.width, y1 - y0);
+        let mut top = 0;
+        for i in 0..self.segments.len() {
+            let h = self.segments[i].1;
+            let (from, to) = (y0.max(top), y1.min(top + h));
+            if from < to {
+                let seg = self.segment(i)?;
+                let part = seg
+                    .crop_imm(0, from - top, seg.width(), to - from)
+                    .to_rgba8();
+                image::imageops::replace(&mut out, &part, 0, i64::from(from - y0));
+            }
+            top += h;
+            if top >= y1 {
+                break;
+            }
+        }
+        Ok(DynamicImage::ImageRgba8(out))
+    }
+
+    fn segment(&mut self, i: usize) -> Result<&DynamicImage> {
+        if let Some(at) = self.decoded.iter().position(|(n, _)| *n == i) {
+            let hit = self.decoded.remove(at);
+            self.decoded.push(hit);
+        } else {
+            let path = &self.segments[i].0;
+            let image =
+                image::open(path).with_context(|| format!("{}を読めません", path.display()))?;
+            if self.decoded.len() >= CACHE_SEGMENTS {
+                self.decoded.remove(0);
+            }
+            self.decoded.push((i, image));
+        }
+        Ok(&self.decoded.last().expect("直前に入れた").1)
+    }
+}
+
+/// 元の画像（`width`×`height`画素）を、幅`cols`桁（文字は`font`画素）に縮めて出す時の換算。
+#[derive(Debug, Clone, Copy)]
+struct Scale {
+    width: u32,
+    height: u32,
+    cols: u16,
+    font: (u32, u32),
+}
+
+impl Scale {
+    /// 1行が元の画像の何画素か。
+    fn px_per_row(self) -> f64 {
+        let out_w = f64::from(u32::from(self.cols).max(1) * self.font.0.max(1));
+        f64::from(self.font.1.max(1)) * f64::from(self.width) / out_w
+    }
+
+    fn rows(self) -> usize {
+        (f64::from(self.height) / self.px_per_row()).ceil() as usize
+    }
+
+    fn row_of(self, px: usize) -> usize {
+        (px as f64 / self.px_per_row()).round() as usize
+    }
+
+    fn px_of(self, row: usize) -> usize {
+        (row as f64 * self.px_per_row()).floor() as usize
+    }
+
+    /// `index`番目のタイル（高さ`rows`行）の、元の画像の帯（`y0`〜`y1`）と、出す画素の大きさ・行数。
+    fn tile(self, index: usize, rows: u16) -> (u32, u32, u32, u32, u16) {
+        let ppr = self.px_per_row();
+        let first = index * usize::from(rows);
+        let here = (self.rows().saturating_sub(first)).min(usize::from(rows));
+        if here == 0 {
+            return (0, 0, 0, 0, 0);
+        }
+        let y0 = ((first as f64 * ppr).floor() as u32).min(self.height - 1);
+        let y1 = (((first + here) as f64 * ppr).ceil() as u32).clamp(y0 + 1, self.height);
+        let out_w = u32::from(self.cols) * self.font.0;
+        let out_h = ((f64::from(y1 - y0) / ppr * f64::from(self.font.1)).round() as u32)
+            .clamp(1, here as u32 * self.font.1);
+        (y0, y1, out_w, out_h, here as u16)
+    }
+}
+
+/// 打ちかけのキー（`gg`の1打目と、`5j`のような回数）。
+#[derive(Debug, Default)]
+struct Keys {
+    pending_g: bool,
+    count: Option<usize>,
+}
+
+/// キーで決まる動き。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// 行で動く
+    Rows(isize),
+    /// 画面の高さの何分の何で動く（`(向き, 半分か)`）
+    Screen(isize, bool),
+    Top,
+    Bottom,
+}
+
+impl Keys {
+    fn action(&mut self, key: KeyEvent) -> Option<Result<Step, Exit>> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let pending_g = std::mem::take(&mut self.pending_g);
+        if let KeyCode::Char(c @ '0'..='9') = key.code
+            && !(c == '0' && self.count.is_none())
+        {
+            let d = c as usize - '0' as usize;
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            return None;
+        }
+        let n = self.count.take().unwrap_or(1) as isize;
+        Some(Ok(match key.code {
+            KeyCode::Char('g') if pending_g => Step::Top,
+            KeyCode::Char('g') => {
+                self.pending_g = true;
+                return None;
+            }
+            KeyCode::Char('c') if ctrl => return Some(Err(Exit::Quit)),
+            KeyCode::Char('e') if ctrl => Step::Rows(n),
+            KeyCode::Char('y') if ctrl => Step::Rows(-n),
+            KeyCode::Char('d') if ctrl => Step::Screen(1, true),
+            KeyCode::Char('u') if ctrl => Step::Screen(-1, true),
+            KeyCode::Char('f') if ctrl => Step::Screen(1, false),
+            KeyCode::Char('b') if ctrl => Step::Screen(-1, false),
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Enter => Step::Rows(n),
+            KeyCode::Char('k') | KeyCode::Up => Step::Rows(-n),
+            KeyCode::Char('d') => Step::Screen(1, true),
+            KeyCode::Char('u') => Step::Screen(-1, true),
+            KeyCode::Char(' ' | 'f') | KeyCode::PageDown => Step::Screen(1, false),
+            KeyCode::Char('b') | KeyCode::PageUp => Step::Screen(-1, false),
+            KeyCode::Home => Step::Top,
+            KeyCode::Char('G') | KeyCode::End => Step::Bottom,
+            KeyCode::Char('i') => return Some(Err(Exit::ToText)),
+            KeyCode::Char('e') => return Some(Err(Exit::Edit)),
+            KeyCode::Char('q') | KeyCode::Esc => return Some(Err(Exit::Quit)),
+            _ => return None,
+        }))
+    }
+}
+
+/// 動いた後の上端の行。`total`行のうち、高さ`height`行の画面に収まる範囲にする。
+fn stepped(top: usize, step: Step, height: usize, total: usize) -> usize {
+    let last = total.saturating_sub(height);
+    let next = match step {
+        Step::Rows(d) => top.saturating_add_signed(d),
+        Step::Screen(sign, half) => {
+            let by = if half {
+                (height / 2).max(1)
+            } else {
+                height.saturating_sub(2).max(1)
+            };
+            top.saturating_add_signed(sign * by as isize)
+        }
+        Step::Top => 0,
+        Step::Bottom => last,
+    };
+    next.min(last)
+}
+
+/// 全画面で動かす。`top`は上端の位置（元の画像の画素）で、閉じた時の位置が入って返る。
+/// `notice`は最初にステータス行へ出す知らせ。
+pub fn run(
+    terminal: &mut DefaultTerminal,
+    page: &mut WebPage,
+    name: &str,
+    top: &mut usize,
+    notice: Option<String>,
+) -> Result<Exit> {
+    let mut keys = Keys::default();
+    let mut message = notice;
+    let mut dirty = true;
+    loop {
+        let screen: Rect = terminal.size()?.into();
+        let body = body_area(screen);
+        let total = page.rows(body.width);
+        let height = usize::from(body.height);
+        let mut row = page
+            .row_of(*top, body.width)
+            .min(total.saturating_sub(height));
+        if dirty {
+            terminal.draw(|f| {
+                page.draw(f, body, row);
+                draw_status(f, name, row, height, total, message.as_deref());
+            })?;
+        }
+        dirty = true;
+        // 溜まった入力（ホイールを回し続けた時など）はまとめて動かしてから描く
+        let mut moved = false;
+        let mut ev = event::read()?;
+        loop {
+            match ev {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    message = None;
+                    match keys.action(key) {
+                        Some(Ok(step)) => {
+                            row = stepped(row, step, height, total);
+                            moved = true;
+                        }
+                        Some(Err(exit)) => {
+                            *top = page.px_of(row, body.width);
+                            return Ok(exit);
+                        }
+                        None => {}
+                    }
+                }
+                Event::Mouse(MouseEvent { kind, .. }) => {
+                    let d = match kind {
+                        MouseEventKind::ScrollDown => crate::viewer::WHEEL_STEP,
+                        MouseEventKind::ScrollUp => -crate::viewer::WHEEL_STEP,
+                        _ => 0,
+                    };
+                    if d != 0 {
+                        row = stepped(row, Step::Rows(d), height, total);
+                        moved = true;
+                    } else if !moved {
+                        dirty = false;
+                    }
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
+            ev = event::read()?;
+        }
+        if moved {
+            *top = page.px_of(row, body.width);
+            dirty = true;
+        }
+    }
+}
+
+/// 画面のうち、絵を描く場所（下の1行はステータス行）。
+fn body_area(screen: Rect) -> Rect {
+    let [body, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(screen);
+    body
+}
+
+fn draw_status(
+    frame: &mut Frame,
+    name: &str,
+    top: usize,
+    height: usize,
+    total: usize,
+    message: Option<&str>,
+) {
+    let [_, status] =
+        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+    let left = match message {
+        Some(m) => format!(" {m}"),
+        None => format!(
+            " {name}  {}  {}",
+            position(top, height, total),
+            graphics::protocol_name()
+        ),
+    };
+    let right = "j/k:スクロール  Space/b:1画面  gg/G:先頭/末尾  i:ソース  e:編集  q:終了 ";
+    let gap = (status.width as usize).saturating_sub(left.width() + right.width());
+    let line = Line::from(vec![
+        Span::raw(left),
+        Span::raw(" ".repeat(gap)),
+        Span::raw(right).dim(),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::new().bg(Color::Indexed(238)).fg(Color::White)),
+        status,
+    );
+}
+
+/// 見えている行の範囲と、どこまで読んだか（%）。
+pub fn position(top: usize, height: usize, total: usize) -> String {
+    let end = (top + height).min(total);
+    let percent = if total <= height {
+        100
+    } else {
+        end * 100 / total.max(1)
+    };
+    format!("{}〜{end} / {total}行（{percent}%）", top + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scale(cols: u16) -> Scale {
+        // 幅2560・高さ10000画素を、文字10×20画素の端末に出す
+        Scale {
+            width: 2560,
+            height: 10000,
+            cols,
+            font: (10, 20),
+        }
+    }
+
+    #[test]
+    fn rows_follow_the_width() {
+        // 256桁なら等倍（1行20画素）、128桁なら半分（1行40画素）
+        assert_eq!(scale(256).rows(), 500);
+        assert_eq!(scale(128).rows(), 250);
+        // 行と画素は行き来しても同じ行に戻る
+        for row in [0, 1, 37, 249] {
+            let s = scale(128);
+            assert_eq!(s.row_of(s.px_of(row)), row);
+        }
+    }
+
+    #[test]
+    fn tiles_cover_the_image_without_gaps() {
+        let s = scale(100);
+        let rows = 30;
+        let mut covered = 0;
+        let mut index = 0;
+        loop {
+            let (y0, y1, w, h, here) = s.tile(index, rows);
+            if here == 0 {
+                break;
+            }
+            assert!(y0 <= covered && y1 > covered, "{index}: {y0}..{y1}");
+            assert_eq!(w, 1000);
+            assert!(h <= u32::from(here) * 20);
+            covered = y1;
+            index += 1;
+        }
+        assert_eq!(covered, 10000);
+        assert_eq!(index, s.rows().div_ceil(usize::from(rows)));
+    }
+
+    #[test]
+    fn steps_stay_on_the_page() {
+        assert_eq!(stepped(0, Step::Rows(-3), 10, 100), 0);
+        assert_eq!(stepped(85, Step::Rows(10), 10, 100), 90);
+        assert_eq!(stepped(0, Step::Screen(1, false), 10, 100), 8);
+        assert_eq!(stepped(20, Step::Screen(-1, true), 10, 100), 15);
+        assert_eq!(stepped(3, Step::Bottom, 10, 100), 90);
+        assert_eq!(stepped(3, Step::Bottom, 10, 5), 0);
+    }
+
+    #[test]
+    fn keys_scroll_and_exit() {
+        let mut k = Keys::default();
+        let press = |k: &mut Keys, c| k.action(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        assert_eq!(press(&mut k, 'j'), Some(Ok(Step::Rows(1))));
+        assert_eq!(press(&mut k, '5'), None);
+        assert_eq!(press(&mut k, 'k'), Some(Ok(Step::Rows(-5))));
+        assert_eq!(press(&mut k, 'g'), None);
+        assert_eq!(press(&mut k, 'g'), Some(Ok(Step::Top)));
+        assert_eq!(press(&mut k, 'G'), Some(Ok(Step::Bottom)));
+        assert_eq!(press(&mut k, ' '), Some(Ok(Step::Screen(1, false))));
+        assert_eq!(press(&mut k, 'i'), Some(Err(Exit::ToText)));
+        assert_eq!(press(&mut k, 'e'), Some(Err(Exit::Edit)));
+        assert_eq!(press(&mut k, 'q'), Some(Err(Exit::Quit)));
+    }
+
+    #[test]
+    fn position_shows_range_and_percent() {
+        assert_eq!(position(0, 10, 100), "1〜10 / 100行（10%）");
+        assert_eq!(position(90, 10, 100), "91〜100 / 100行（100%）");
+        assert_eq!(position(0, 10, 4), "1〜4 / 4行（100%）");
+    }
+}

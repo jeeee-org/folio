@@ -6,6 +6,7 @@
 
 pub mod ansi;
 pub mod browser;
+pub mod chrome;
 pub mod clipboard;
 pub mod config;
 pub mod convert;
@@ -24,3 +25,4 @@ pub mod search;
 pub mod select;
 pub mod viewer;
 pub mod vim;
+pub mod webpage;

@@ -31,6 +31,7 @@ use crate::render::{self, Flow, ImageSlot, Options, Rendered, TableSpan, Theme};
 use crate::search;
 use crate::select::{self, Dragger};
 use crate::viewer;
+use crate::webpage::WebPage;
 
 /// プレビューで読む上限（バイト）。これより大きいファイルは読まない。
 pub const PREVIEW_MAX_BYTES: u64 = 1024 * 1024;
@@ -279,27 +280,51 @@ fn scroll_caption(scroll: usize, height: usize, total: usize) -> String {
     )
 }
 
-/// 見た目で出すプレビュー（画像ファイルと、描ける端末でのPDF）。
+/// 見た目で出すプレビュー（画像ファイルと、描ける端末でのPDF・PowerPoint・HTML）。
 struct VisualPreview {
     path: PathBuf,
-    /// 実際に開いたファイル（PowerPointなら変換したPDF、他は`path`と同じ）
+    /// 実際に開いたもの（PowerPointなら変換したPDF、HTMLなら撮った画像のフォルダ、他は`path`と同じ）
     source: PathBuf,
     /// 開けなければその理由
-    visual: Result<Visual, String>,
-    /// 出しているページ（0始まり）
+    visual: Result<Look, String>,
+    /// 出しているページ（0始まり）。HTMLは上端の位置（撮った画像の画素）
     page: usize,
+    /// 最後に描いた欄の大きさ（HTMLのスクロールの換算に使う）
+    body: Size,
     /// 最後にめくった向き（まだめくっていなければ`None`）
     flipped: Option<isize>,
     /// ホイールでめくりすぎないための関所
     wheel: WheelGate,
 }
 
+/// 見た目の出し方。
+enum Look {
+    /// 画像ファイル1枚か、PDFのページ
+    Pages(Visual),
+    /// HTML（縦に続く1枚をスクロールする）
+    Web(WebPage),
+}
+
 impl VisualPreview {
+    fn is_web(&self) -> bool {
+        matches!(self.visual, Ok(Look::Web(_)))
+    }
+
     /// `delta`枚めくる（範囲に収める）。
     fn flip(&mut self, delta: isize) {
-        if let Ok(v) = &self.visual {
+        if let Ok(Look::Pages(v)) = &self.visual {
             self.page = moved(self.page, v.page_count(), Move::By(delta));
             self.flipped = Some(delta);
+        }
+    }
+
+    /// HTMLを`delta`行スクロールする（範囲に収める）。
+    fn scroll_web(&mut self, delta: isize) {
+        if let Ok(Look::Web(web)) = &self.visual {
+            let cols = self.body.width;
+            let last = web.rows(cols).saturating_sub(usize::from(self.body.height));
+            let row = web.row_of(self.page, cols).min(last);
+            self.page = web.px_of(row.saturating_add_signed(delta).min(last), cols);
         }
     }
 }
@@ -328,7 +353,7 @@ fn wants_visual(path: &Path) -> bool {
     visual && fs::metadata(path).is_ok_and(|m| m.len() <= PDF_PREVIEW_MAX_BYTES)
 }
 
-/// プレビューの前にPDFへ変換する項目なら、その種類。HTMLは画素で描ける端末でだけ
+/// プレビューの前に変換する（PowerPointはPDFに、HTMLは画像に）項目なら、その種類。HTMLは画素で描ける端末でだけ
 /// （描けなければソースをそのまま出すので変換しない）。
 fn conversion(entry: &Entry, config: &Config) -> Option<Kind> {
     if entry.is_dir {
@@ -549,6 +574,11 @@ impl<'c> Browser<'c> {
                     -viewer::WHEEL_STEP
                 };
                 if self.preview_area.contains(at)
+                    && let Some(vp) = self.visual_preview.as_mut()
+                    && vp.is_web()
+                {
+                    vp.scroll_web(step);
+                } else if self.preview_area.contains(at)
                     && let Some(vp) = self.visual_preview.as_mut()
                 {
                     // 見た目のプレビューでは、1回の操作で1枚めくる
@@ -1028,7 +1058,11 @@ impl<'c> Browser<'c> {
     /// プレビューを`J`/`K`で動かす。見た目のプレビューでは1枚めくり、文字なら行を送る。
     fn scroll_preview(&mut self, delta: isize) {
         if let Some(vp) = &mut self.visual_preview {
-            vp.flip(delta.signum());
+            if vp.is_web() {
+                vp.scroll_web(delta);
+            } else {
+                vp.flip(delta.signum());
+            }
             return;
         }
         let height = self.preview_inner.height as usize;
@@ -1102,7 +1136,7 @@ impl<'c> Browser<'c> {
             ..area
         };
         self.preview_inner = inner;
-        // PowerPoint・HTMLは変換が済んでから、出来たPDFを出す
+        // PowerPoint・HTMLは変換が済んでから、出来たもの（PDF・撮った画像）を出す
         let converted = self
             .current()
             .and_then(|e| Some((e.path.clone(), conversion(e, self.config)?)));
@@ -1181,7 +1215,7 @@ impl<'c> Browser<'c> {
 
     /// PowerPoint・HTMLの変換結果を用意する。
     fn prepare_slides(&mut self, path: &Path, kind: Kind) -> Prepared {
-        let pdf = match convert::pdf_path(path, kind) {
+        let pdf = match convert::output_path(path, kind) {
             Ok(p) => p,
             Err(e) => {
                 self.slides = None;
@@ -1248,7 +1282,7 @@ impl<'c> Browser<'c> {
         true
     }
 
-    /// プレビューで実際に読むファイル（PowerPointなら変換したPDF、HTMLは変換できていればそのPDF。
+    /// プレビューで実際に読むもの（PowerPointなら変換したPDF、HTMLは撮れていれば撮った画像のフォルダ。
     /// できなければソースを読む）。
     fn preview_source(&self, path: &Path) -> PathBuf {
         let format = crate::format::resolve(path, None);
@@ -1267,15 +1301,24 @@ impl<'c> Browser<'c> {
         let same = self.visual_preview.as_ref().filter(|v| v.path == path);
         if same.is_none_or(|v| v.source != source) {
             let format = crate::format::resolve(&source, None);
-            let visual = Visual::open(&source, format).map_err(|e| format!("{e:#}"));
-            // 変換し直した時は、見ていたページのまま
-            let last = visual.as_ref().map_or(0, |v| v.page_count() - 1);
+            let visual = if source.is_dir() {
+                WebPage::open(&source).map(Look::Web)
+            } else {
+                Visual::open(&source, format).map(Look::Pages)
+            }
+            .map_err(|e| format!("{e:#}"));
+            // 変換し直した時は、見ていたページのまま（HTMLの位置は描く時に収める）
+            let last = match &visual {
+                Ok(Look::Pages(v)) => v.page_count() - 1,
+                _ => usize::MAX,
+            };
             let page = same.map_or(0, |v| v.page.min(last));
             self.visual_preview = Some(VisualPreview {
                 path: path.to_path_buf(),
                 source,
                 visual,
                 page,
+                body: Size::default(),
                 flipped: None,
                 wheel: WheelGate::default(),
             });
@@ -1285,8 +1328,22 @@ impl<'c> Browser<'c> {
         };
         let [body, caption] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+        vp.body = body.as_size();
         let visual = match &mut vp.visual {
-            Ok(v) => v,
+            Ok(Look::Pages(v)) => v,
+            Ok(Look::Web(web)) => {
+                let (height, total) = (usize::from(body.height), web.rows(body.width));
+                let row = web
+                    .row_of(vp.page, body.width)
+                    .min(total.saturating_sub(height));
+                web.draw(frame, body, row);
+                let text = format!(
+                    "{}（J/Kかホイールでスクロール・Enterで全画面）",
+                    crate::webpage::position(row, height, total)
+                );
+                frame.render_widget(Paragraph::new(Line::from(text).dim()), caption);
+                return;
+            }
             Err(e) => {
                 let line = Line::from(format!("プレビューなし（{e}）")).dim();
                 frame.render_widget(Paragraph::new(line), area);

@@ -1,5 +1,5 @@
-//! PowerPointとHTMLをPDFにする。見た目も文字もPDFの仕組みに渡して出す。
-//! PowerPointはLibreOffice（`soffice`）で、HTMLは画面なしのChrome（Chromium）で変換する。
+//! PowerPointをPDFに、HTMLを縦に続く画像にする。PowerPointは見た目も文字もPDFの仕組みに渡して出す。
+//! PowerPointはLibreOffice（`soffice`）で、HTMLは画面なしのChrome（Chromium）で撮る（`chrome`）。
 //! 変換は時間がかかるので結果を`~/.cache/folio/slides`に置き、ファイルが変わるまで使い回す。
 //! ファイラーからは裏で動かし（`Job`）、別の項目へ移ったら止める。
 
@@ -18,6 +18,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
+
+use crate::chrome;
 
 /// 変換を諦めるまでの時間。
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -56,7 +58,7 @@ const PROFILE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 pub enum Kind {
     /// PowerPoint（LibreOfficeで変換）
     Slides,
-    /// HTML（Chromeで印刷）。`javascript`が偽ならスクリプトを止めて描く
+    /// HTML（Chromeで画面の見た目を撮る）。`javascript`が偽ならスクリプトを止めて描く
     Html { javascript: bool },
 }
 
@@ -100,13 +102,14 @@ fn cache_dir() -> Result<PathBuf> {
     Ok(base.join("folio").join("slides"))
 }
 
-/// `path`の今の中身に対応する変換結果の場所（まだ無いこともある）。
+/// `path`の今の中身に対応する変換結果の場所（まだ無いこともある）。PowerPointはPDFのファイル、
+/// HTMLは撮った画像を置くフォルダ（`chrome::segments`で読む）。
 /// ファイルの更新日時か大きさ、HTMLならスクリプトを動かすかが変わると別の場所になる。
-pub fn pdf_path(path: &Path, kind: Kind) -> Result<PathBuf> {
-    pdf_path_in(&cache_dir()?, path, kind)
+pub fn output_path(path: &Path, kind: Kind) -> Result<PathBuf> {
+    output_path_in(&cache_dir()?, path, kind)
 }
 
-fn pdf_path_in(cache: &Path, path: &Path, kind: Kind) -> Result<PathBuf> {
+fn output_path_in(cache: &Path, path: &Path, kind: Kind) -> Result<PathBuf> {
     let why = || format!("{}を読めません", path.display());
     let full = fs::canonicalize(path).with_context(why)?;
     let meta = fs::metadata(&full).with_context(why)?;
@@ -115,13 +118,17 @@ fn pdf_path_in(cache: &Path, path: &Path, kind: Kind) -> Result<PathBuf> {
     meta.len().hash(&mut hasher);
     meta.modified().ok().hash(&mut hasher);
     // PowerPointは前からの変換結果をそのまま使えるよう、種類を混ぜない
-    if let Kind::Html { javascript } = kind {
-        ("html", javascript).hash(&mut hasher);
-    }
-    Ok(cache.join(format!("{:016x}.pdf", hasher.finish())))
+    let extension = match kind {
+        Kind::Slides => "pdf",
+        Kind::Html { javascript } => {
+            ("html", javascript, chrome::WIDTH, chrome::SCALE).hash(&mut hasher);
+            "web"
+        }
+    };
+    Ok(cache.join(format!("{:016x}.{extension}", hasher.finish())))
 }
 
-/// PDFにして、その場所を返す。終わるまで待つ（変換済みならすぐ返る）。
+/// 変換して、その場所を返す。終わるまで待つ（変換済みならすぐ返る）。
 pub fn to_pdf(path: &Path, kind: Kind) -> Result<PathBuf> {
     convert(
         &cache_dir()?,
@@ -201,7 +208,7 @@ fn convert(
     program: &str,
     cancel: &AtomicBool,
 ) -> Result<PathBuf> {
-    let pdf = pdf_path_in(cache, path, kind)?;
+    let pdf = output_path_in(cache, path, kind)?;
     if pdf.exists() {
         return Ok(pdf);
     }
@@ -235,22 +242,28 @@ fn convert(
 
     let work = WorkDir::new(cache)?;
     let input = fs::canonicalize(path)?;
-    let mut child = match kind {
-        Kind::Slides => spawn_soffice(program, cache, &work.0, &input)?,
-        Kind::Html { javascript } => spawn_browser(program, &work.0, &input, javascript)?,
-    };
+    if let Kind::Html { javascript } = kind {
+        let out = work.0.join("out");
+        let deadline = Instant::now() + TIMEOUT;
+        let profile = work.0.join("profile");
+        chrome::capture(
+            program, &profile, &input, &out, javascript, cancel, deadline,
+        )?;
+        fs::rename(&out, &pdf)?;
+        return Ok(pdf);
+    }
+    let mut child = spawn_soffice(program, cache, &work.0, &input)?;
     let status = wait(&mut child, cancel)?;
     let made = fs::read_dir(&work.0)?
         .flatten()
         .map(|e| e.path())
         .find(|p| p.extension().is_some_and(|e| e == "pdf"));
-    match (made, kind) {
-        (Some(made), _) => fs::rename(&made, &pdf)?,
+    match made {
+        Some(made) => fs::rename(&made, &pdf)?,
         // 失敗しても0で終わることがあるので、出来たかどうかで見る
-        (None, Kind::Slides) => bail!(
+        None => bail!(
             "LibreOfficeで変換できません（壊れているか、libreoffice-impressが入っていない。{status}）"
         ),
-        (None, Kind::Html { .. }) => bail!("ChromeでPDFにできませんでした（{status}）"),
     }
     Ok(pdf)
 }
@@ -318,72 +331,6 @@ fn spawn_soffice(soffice: &str, cache: &Path, out: &Path, input: &Path) -> Resul
     }
 }
 
-/// 画面なしのChromeでHTMLを印刷し、`work/out.pdf`に出す。
-fn spawn_browser(browser: &str, work: &Path, input: &Path, javascript: bool) -> Result<Child> {
-    // スクリプトを止めるChromeの起動時の指定は、印刷まで止めてしまう（PDFが出来ない）。
-    // 代わりに、スクリプトを禁じる指定を頭に足した写しを作業用フォルダに置いて開く
-    let page = if javascript {
-        input.to_path_buf()
-    } else {
-        let source = fs::read(input).with_context(|| format!("{}を読めません", input.display()))?;
-        let dir = input.parent().unwrap_or(Path::new("/"));
-        let copy = work.join("page.html");
-        fs::write(&copy, without_scripts(&source, dir))?;
-        copy
-    };
-    let mut command = Command::new(browser);
-    command
-        .args([
-            "--headless",
-            "--disable-gpu",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--no-pdf-header-footer",
-        ])
-        // 利用者が開いているChromeと混ざらないよう、設定フォルダを分ける
-        .arg(format!(
-            "--user-data-dir={}",
-            work.join("profile").display()
-        ))
-        .arg(format!("--print-to-pdf={}", work.join("out.pdf").display()))
-        .arg(file_url(&page));
-    match spawn(command) {
-        Ok(child) => Ok(child),
-        Err(e) => bail!("{browser}を起動できません: {e}"),
-    }
-}
-
-/// HTMLの頭（`<!DOCTYPE>`の後）に、スクリプトを禁じる指定と、相対パスを元の場所で
-/// 解くための`<base>`を足す（`<!DOCTYPE>`より前に置くと古い描き方になってしまう）。
-fn without_scripts(source: &[u8], dir: &Path) -> Vec<u8> {
-    let start = source.strip_prefix(b"\xef\xbb\xbf").map_or(0, |_| 3);
-    let rest = &source[start..];
-    let blank = rest.iter().take_while(|b| b.is_ascii_whitespace()).count();
-    let doctype = rest[blank..]
-        .get(..9)
-        .is_some_and(|h| h.eq_ignore_ascii_case(b"<!doctype"));
-    let at = if doctype {
-        rest[blank..]
-            .iter()
-            .position(|&b| b == b'>')
-            .map_or(start, |i| start + blank + i + 1)
-    } else {
-        start
-    };
-    let mut base = file_url(dir);
-    if !base.ends_with('/') {
-        base.push('/');
-    }
-    let head = format!(
-        "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><base href=\"{base}\">"
-    );
-    let mut out = Vec::with_capacity(source.len() + head.len());
-    out.extend_from_slice(&source[..at]);
-    out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(&source[at..]);
-    out
-}
-
 fn spawn(mut command: Command) -> std::io::Result<Child> {
     command
         .stdin(Stdio::null())
@@ -403,18 +350,23 @@ fn wait(child: &mut Child, cancel: &AtomicBool) -> Result<ExitStatus> {
         }
         let late = started.elapsed() > TIMEOUT;
         if late || cancel.load(Ordering::Relaxed) {
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", child.id())])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(child);
             check(cancel)?;
             bail!("変換が{}秒で終わりませんでした", TIMEOUT.as_secs());
         }
         thread::sleep(TICK);
     }
+}
+
+/// `child`の組（`process_group(0)`で起動したもの）をまとめて止める。
+pub(crate) fn kill_group(child: &mut Child) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", child.id())])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// 古い変換結果と、途中で落ちて残った作業用フォルダを消す。
@@ -430,7 +382,7 @@ fn prune(cache: &Path) {
         };
         let age = now.duration_since(modified).unwrap_or_default();
         let path = e.path();
-        if path.extension().is_some_and(|x| x == "pdf") {
+        if path.extension().is_some_and(|x| x == "pdf" || x == "web") {
             pdfs.push((age, path));
         } else if e.file_name().to_string_lossy().starts_with("work-") && age > KEEP_WORK {
             let _ = fs::remove_dir_all(path);
@@ -440,13 +392,17 @@ fn prune(cache: &Path) {
     for (i, (age, path)) in pdfs.iter().enumerate() {
         // これから1つ増えるので、その分も空ける
         if i + 1 >= KEEP_FILES || *age > KEEP_FOR {
-            let _ = fs::remove_file(path);
+            if path.is_dir() {
+                let _ = fs::remove_dir_all(path);
+            } else {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
 
 /// `file://`のURLにする（英数字と一部の記号以外は%で表す）。
-fn file_url(path: &Path) -> String {
+pub(crate) fn file_url(path: &Path) -> String {
     let mut url = String::from("file://");
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
@@ -591,61 +547,50 @@ mod tests {
         assert!(gone);
     }
 
-    /// Chromeの代わりに動かすスクリプト。開いたURLを`opened`に書き、PDFを出す。
-    fn fake_browser(t: &Temp) -> String {
-        let p = t.file(
-            "fake-chrome",
-            format!(
-                "#!/bin/sh\nfor a; do case $a in --print-to-pdf=*) out=${{a#--print-to-pdf=}};; file://*) url=$a;; esac; done\necho \"$url\" > {}\necho pdf > \"$out\"\n",
-                t.0.join("opened").display()
-            )
-            .as_bytes(),
-        );
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-        p.display().to_string()
-    }
-
     #[test]
-    fn converts_html_with_or_without_scripts() {
+    fn html_goes_to_its_own_place() {
         let t = Temp::new("html");
         let cache = t.0.join("cache");
-        let fake = fake_browser(&t);
         let src = t.file("a.html", b"<!DOCTYPE html><p>x</p>");
-        let on = Kind::Html { javascript: true };
-        let off = Kind::Html { javascript: false };
-        // スクリプトを動かすなら元のファイルをそのまま開く
-        let with = convert(&cache, &src, on, &fake, &GO).unwrap();
-        let opened = fs::read_to_string(t.0.join("opened")).unwrap();
-        assert_eq!(opened.trim(), file_url(&fs::canonicalize(&src).unwrap()));
-        // 止めるなら写しを開く。結果は別の場所に置く
-        let without = convert(&cache, &src, off, &fake, &GO).unwrap();
-        assert_ne!(with, without);
-        let opened = fs::read_to_string(t.0.join("opened")).unwrap();
-        assert!(opened.trim().ends_with("/page.html"), "{opened}");
-        // PowerPointとも別の場所
-        assert_ne!(pdf_path_in(&cache, &src, Kind::Slides).unwrap(), with);
-        // 出来なければ理由を返す
-        let broken = t.fake("exit 0");
-        let src = t.file("b.html", b"<p>y</p>");
-        let e = convert(&cache, &src, on, &broken, &GO).unwrap_err();
-        assert!(e.to_string().contains("Chrome"), "{e}");
+        let on = output_path_in(&cache, &src, Kind::Html { javascript: true }).unwrap();
+        let off = output_path_in(&cache, &src, Kind::Html { javascript: false }).unwrap();
+        assert_ne!(on, off);
+        assert!(on.extension().is_some_and(|e| e == "web"));
+        assert_ne!(output_path_in(&cache, &src, Kind::Slides).unwrap(), on);
     }
 
+    /// このPCにChromeがあれば、実物で撮る（スクリプトの有無で縦の長さが変わる）。
     #[test]
-    fn without_scripts_goes_after_the_doctype() {
-        let dir = Path::new("/a b");
-        let head = "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><base href=\"file:///a%20b/\">";
-        let run = |s: &str| String::from_utf8(without_scripts(s.as_bytes(), dir)).unwrap();
-        assert_eq!(
-            run("\n<!doctype html>\n<p>x"),
-            format!("\n<!doctype html>{head}\n<p>x")
+    fn captures_html_with_chrome() {
+        let Some(browser) = find_browser() else {
+            return;
+        };
+        let t = Temp::new("chrome");
+        let cache = t.0.join("cache");
+        let rows: String = (0..200).map(|i| format!("<p>{i}</p>")).collect();
+        let body = format!(
+            "<!DOCTYPE html><body style=\"margin:0\"><script>document.write('{rows}')</script><p>x</p></body>"
         );
-        assert_eq!(run("<p>x"), format!("{head}<p>x"));
-        assert_eq!(
-            run("\u{feff}<!DOCTYPE html><p>"),
-            format!("\u{feff}<!DOCTYPE html>{head}<p>")
+        let src = t.file("a b.html", body.as_bytes());
+        let height = |javascript| {
+            let dir = convert(&cache, &src, Kind::Html { javascript }, &browser, &GO).unwrap();
+            chrome::segments(&dir)
+                .unwrap()
+                .iter()
+                .map(|p| image::image_dimensions(p).unwrap())
+                .inspect(|&(w, _)| assert_eq!(w, chrome::WIDTH * chrome::SCALE))
+                .map(|(_, h)| h)
+                .sum::<u32>()
+        };
+        let (with, without) = (height(true), height(false));
+        assert!(with > without * 10, "{with} {without}");
+        // 作業用フォルダは残さない
+        assert!(
+            fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with("work-"))
         );
-        assert!(run("").starts_with("<meta"));
     }
 
     #[test]

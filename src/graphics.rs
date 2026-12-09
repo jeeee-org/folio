@@ -78,8 +78,14 @@ fn in_multiplexer() -> bool {
         || std::env::var("TERM").is_ok_and(|t| t.starts_with("tmux") || t.starts_with("screen"))
 }
 
-fn picker() -> &'static Picker {
+pub(crate) fn picker() -> &'static Picker {
     PICKER.get_or_init(Picker::halfblocks)
+}
+
+/// 端末の1文字の大きさ（画素。幅・高さ）。
+pub(crate) fn font_size() -> (u16, u16) {
+    let f = picker().font_size();
+    (f.width, f.height)
 }
 
 /// 画素で描ける端末か（ブロック文字での近似しかできないなら`false`）。

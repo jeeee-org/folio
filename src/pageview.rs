@@ -25,7 +25,7 @@ pub enum Exit {
     Quit,
     /// 文字の表示へ切り替える（PDFだけ）
     ToText,
-    /// 元のファイルをエディタで開く（HTMLだけ）
+    /// 元のファイルをエディタで開く（HTMLの見た目`webpage`だけ）
     Edit,
 }
 
@@ -157,17 +157,16 @@ impl WheelGate {
 }
 
 /// 見た目の表示を動かす。`page`は開くページで、閉じた時のページが入って返る。
-/// `editable`なら`e`で`Exit::Edit`を返す（HTML）。`notice`は最初にステータス行へ出す知らせ。
+/// `notice`は最初にステータス行へ出す知らせ。
 pub fn run(
     terminal: &mut DefaultTerminal,
     visual: &mut Visual,
     name: &str,
     page: &mut usize,
-    editable: bool,
     notice: Option<String>,
 ) -> Result<Exit> {
     let can_text = visual.is_pdf();
-    let hint = hint(can_text, editable);
+    let hint = hint(can_text);
     let mut keys = Keys::default();
     let mut wheel = WheelGate::default();
     let mut message: Option<String> = notice;
@@ -202,7 +201,6 @@ pub fn run(
                 match keys.action(key, can_text) {
                     Some(Ok(m)) => Some(m),
                     Some(Err(exit)) => return Ok(exit),
-                    None if key.code == KeyCode::Char('e') && editable => return Ok(Exit::Edit),
                     None if key.code == KeyCode::Char('e') => {
                         message = Some(crate::viewer::NOT_EDITABLE.to_string());
                         None
@@ -256,11 +254,11 @@ pub fn neighbors(page: usize, back: bool) -> Vec<usize> {
 }
 
 /// ステータス行の右に出すキーの説明。
-fn hint(can_text: bool, editable: bool) -> &'static str {
-    match (can_text, editable) {
-        (true, true) => "j/k:めくる  gg/G/数字G:ページへ  i:ソース  e:編集  q:終了 ",
-        (true, false) => "j/k:めくる  gg/G/数字G:ページへ  i:文字で読む  q:終了 ",
-        (false, _) => "q:終了 ",
+fn hint(can_text: bool) -> &'static str {
+    if can_text {
+        "j/k:めくる  gg/G/数字G:ページへ  i:文字で読む  q:終了 "
+    } else {
+        "q:終了 "
     }
 }
 

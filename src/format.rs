@@ -22,7 +22,7 @@ pub enum Format {
     Pdf,
     /// PowerPoint（LibreOfficeでPDFにしてから、PDFと同じに扱う）
     Slides,
-    /// HTML（見た目はChromeでPDFにしてから。文字の表示は色付きのソース）
+    /// HTML（見た目はChromeで撮った縦に続く1枚。文字の表示は色付きのソース）
     Html,
     /// 画像ファイル（見た目でだけ出す）
     Image,
