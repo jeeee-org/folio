@@ -565,7 +565,7 @@ fn draw_status(
             let zoom = if zoom == 100 {
                 String::new()
             } else {
-                format!("  拡大{zoom}%")
+                format!("  {zoom}%")
             };
             format!(
                 " {name}  {}{zoom}  {}",

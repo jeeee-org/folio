@@ -89,15 +89,24 @@ const ZOOMS: [u16; 15] = [
 
 /// いまのHTMLの拡大率（%）。folioを閉じるまで、全画面とプレビューに効く。
 static HTML_ZOOM: AtomicU16 = AtomicU16::new(100);
+/// 起動した時の拡大率（設定の`view.html_zoom`）。`0`で戻る先。
+static HTML_ZOOM_START: AtomicU16 = AtomicU16::new(100);
+
+/// 起動した時の拡大率を決める（設定から）。
+pub fn start_html_zoom(zoom: u16) {
+    HTML_ZOOM_START.store(zoom, Ordering::Relaxed);
+    HTML_ZOOM.store(zoom, Ordering::Relaxed);
+}
 
 pub fn html_zoom() -> u16 {
     HTML_ZOOM.load(Ordering::Relaxed)
 }
 
-/// HTMLの拡大率を、`step`が正なら1段大きく、負なら1段小さく、0なら等倍にする。変わったら`true`。
+/// HTMLの拡大率を、`step`が正なら1段大きく、負なら1段小さく、0なら起動した時の拡大率にする。
+/// 変わったら`true`。
 pub fn zoom_html(step: i32) -> bool {
     let now = html_zoom();
-    let next = zoomed(now, step);
+    let next = zoomed(now, step, HTML_ZOOM_START.load(Ordering::Relaxed));
     HTML_ZOOM.store(next, Ordering::Relaxed);
     next != now
 }
@@ -107,13 +116,15 @@ pub fn set_html_zoom(zoom: u16) {
     HTML_ZOOM.store(zoom, Ordering::Relaxed);
 }
 
-fn zoomed(now: u16, step: i32) -> u16 {
+fn zoomed(now: u16, step: i32, start: u16) -> u16 {
     let at = ZOOMS
         .iter()
         .position(|&z| z >= now)
         .unwrap_or(ZOOMS.len() - 1);
     match step.signum() {
-        0 => 100,
+        0 => start,
+        // 段の間の値（設定の60など）から大きくする時は、すぐ上の段へ
+        1 if ZOOMS[at] > now => ZOOMS[at],
         1 => ZOOMS[(at + 1).min(ZOOMS.len() - 1)],
         _ => ZOOMS[at.saturating_sub(1)],
     }
@@ -642,12 +653,16 @@ mod tests {
 
     #[test]
     fn zoom_steps_like_a_browser() {
-        assert_eq!(zoomed(100, 1), 110);
-        assert_eq!(zoomed(100, -1), 90);
-        assert_eq!(zoomed(300, 1), 300);
-        assert_eq!(zoomed(50, -1), 33);
-        assert_eq!(zoomed(25, -1), 25);
-        assert_eq!(zoomed(175, 0), 100);
+        assert_eq!(zoomed(100, 1, 100), 110);
+        assert_eq!(zoomed(100, -1, 100), 90);
+        assert_eq!(zoomed(300, 1, 100), 300);
+        assert_eq!(zoomed(50, -1, 100), 33);
+        assert_eq!(zoomed(25, -1, 100), 25);
+        assert_eq!(zoomed(175, 0, 100), 100);
+        // 0は起動した時の拡大率へ。段の間の値からは隣の段へ
+        assert_eq!(zoomed(175, 0, 50), 50);
+        assert_eq!(zoomed(60, 1, 60), 67);
+        assert_eq!(zoomed(60, -1, 60), 50);
     }
 
     #[test]

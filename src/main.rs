@@ -69,6 +69,7 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = folio::config::Config::load()?;
+    folio::convert::start_html_zoom(config.view.html_zoom);
     match cli.command {
         Command::View { path, format } => folio::viewer::run(&path, &config, format),
         Command::Render {

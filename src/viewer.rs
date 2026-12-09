@@ -212,7 +212,7 @@ fn view_pages(
                         } else if step < 0 {
                             "これ以上小さくできません".into()
                         } else {
-                            "等倍です".into()
+                            "起動した時の拡大率です".into()
                         });
                         continue;
                     }

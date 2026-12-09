@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use ratatui::style::{Color, Modifier, Style};
 use serde::Deserialize;
 
@@ -35,6 +35,8 @@ pub struct View {
     /// HTMLの見た目を出す時にJavaScriptを動かすか。既定は動かさない
     /// （開いただけで中のスクリプトが走らないように）
     pub html_javascript: bool,
+    /// HTMLの見た目の、起動した時の拡大率（%。25〜300）。既定は100
+    pub html_zoom: u16,
 }
 
 impl Default for View {
@@ -44,11 +46,23 @@ impl Default for View {
             margin: 1,
             image_max_width: "100%".into(),
             html_javascript: false,
+            html_zoom: 100,
         }
     }
 }
 
 impl View {
+    /// `html_zoom`が扱える範囲か。
+    pub fn check_html_zoom(&self) -> Result<()> {
+        if !(25..=300).contains(&self.html_zoom) {
+            bail!(
+                "view.html_zoom = {} は扱えません（25〜300の%）",
+                self.html_zoom
+            );
+        }
+        Ok(())
+    }
+
     /// `image_max_width`を長さにする。読めなければエラー。
     pub fn image_max_width(&self) -> Result<Length> {
         Length::parse(&self.image_max_width).ok_or_else(|| {
@@ -151,6 +165,10 @@ impl Config {
             .view
             .image_max_width()
             .with_context(|| format!("{}の設定が不正です", path.display()))?;
+        config
+            .view
+            .check_html_zoom()
+            .with_context(|| format!("{}の設定が不正です", path.display()))?;
         Ok(config)
     }
 
@@ -222,6 +240,17 @@ mod tests {
         // 1色しか無ければ全レベルに繰り返す
         assert_eq!(theme.heading[5].fg, Some(Color::Red));
         assert_eq!(theme.code_block.bg, Some(Color::Indexed(236)));
+    }
+
+    #[test]
+    fn html_zoom() {
+        assert_eq!(Config::default().view.html_zoom, 100);
+        let c = Config::parse("[view]\nhtml_zoom = 50\n").unwrap();
+        assert_eq!(c.view.html_zoom, 50);
+        assert!(c.view.check_html_zoom().is_ok());
+        let c = Config::parse("[view]\nhtml_zoom = 10\n").unwrap();
+        let err = c.view.check_html_zoom().unwrap_err().to_string();
+        assert!(err.contains("view.html_zoom"), "{err}");
     }
 
     #[test]
