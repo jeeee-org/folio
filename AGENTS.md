@@ -147,3 +147,4 @@ PJにも、その上位のディレクトリにも`CLAUDE.md`を作らない（�
 - **コミット前に`cargo fmt`と`cargo clippy -- -D warnings`を通す。**
 - 依存を新しく足す時は**選定理由を`NOTES.md`に1行残す**（後から代替を検討できるように）。
 - ユーザーは日本語でやり取りする。ドキュメントも日本語で書く。
+- リモートのLinuxへの入れ替えは`scripts/deploy_remote.py`（送り先はgit管理外の`.deploy-remote`）。スクリプトのテストは`python3 -m unittest discover -s scripts`。

@@ -3,3 +3,6 @@ __pycache__/
 
 # そのPCだけのClaude Code向けの指示（閲覧専用のPCで使う）。git管理に入れない
 CLAUDE.local.md
+
+# リモートへの入れ替えの送り先（scripts/deploy_remote.py。宛先を公開しないためgit管理に入れない）
+.deploy-remote
