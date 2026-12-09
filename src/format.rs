@@ -1,4 +1,4 @@
-//! ファイルの形式（マークダウン・ソースコード・CSV/TSV・プレーンテキスト・PDF・PowerPoint・画像）の判定と、
+//! ファイルの形式（マークダウン・ソースコード・CSV/TSV・プレーンテキスト・PDF・PowerPoint・HTML・画像）の判定と、
 //! 各形式をブロック構造へ変換する入口。中核の一部で、ターミナルには触らない。
 
 use std::fmt;
@@ -7,8 +7,8 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result};
 
+use crate::convert::{self, Kind};
 use crate::document::{self, Block, Inline};
-use crate::office;
 use crate::pdf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum Format {
     Pdf,
     /// PowerPoint（LibreOfficeでPDFにしてから、PDFと同じに扱う）
     Slides,
+    /// HTML（見た目はChromeでPDFにしてから。文字の表示は色付きのソース）
+    Html,
     /// 画像ファイル（見た目でだけ出す）
     Image,
 }
@@ -35,6 +37,7 @@ impl Format {
             "csv" => Format::Csv,
             "tsv" => Format::Tsv,
             "pdf" => Format::Pdf,
+            "html" | "htm" | "xhtml" => Format::Html,
             "pptx" | "pptm" | "ppsx" | "ppsm" | "ppt" | "pps" => Format::Slides,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "svgz" => Format::Image,
             "txt" | "text" | "" => Format::Text,
@@ -47,8 +50,10 @@ impl Format {
     pub fn parse(self, path: &Path, source: &str) -> Vec<Block> {
         match self {
             Format::Markdown => document::parse(source),
-            Format::Code => vec![Block::CodeBlock {
-                lang: Some(extension(path)).filter(|e| !e.is_empty()),
+            Format::Code | Format::Html => vec![Block::CodeBlock {
+                lang: Some(extension(path))
+                    .filter(|e| !e.is_empty())
+                    .or_else(|| (self == Format::Html).then(|| "html".into())),
                 code: source.to_string(),
             }],
             Format::Csv => parse_delimited(source, b','),
@@ -74,9 +79,10 @@ impl FromStr for Format {
             "text" | "txt" => Ok(Format::Text),
             "pdf" => Ok(Format::Pdf),
             "slides" | "pptx" => Ok(Format::Slides),
+            "html" | "htm" => Ok(Format::Html),
             "image" => Ok(Format::Image),
             other => Err(format!(
-                "{other}は形式として解釈できません（markdown / code / csv / tsv / text / pdf / slides / image）"
+                "{other}は形式として解釈できません（markdown / code / csv / tsv / text / pdf / slides / html / image）"
             )),
         }
     }
@@ -92,6 +98,7 @@ impl fmt::Display for Format {
             Format::Text => "text",
             Format::Pdf => "pdf",
             Format::Slides => "slides",
+            Format::Html => "html",
             Format::Image => "image",
         };
         f.write_str(name)
@@ -103,7 +110,7 @@ impl fmt::Display for Format {
 pub fn read_source(path: &Path, format: Option<Format>) -> Result<String> {
     match resolve(path, format) {
         Format::Pdf => return pdf::extract(path),
-        Format::Slides => return pdf::extract(&office::to_pdf(path)?),
+        Format::Slides => return pdf::extract(&convert::to_pdf(path, Kind::Slides)?),
         Format::Image => return Ok(String::new()), // 文字としては読まない
         _ => {}
     }
@@ -135,7 +142,23 @@ impl Format {
 
     /// ページのある形式か（見た目と文字を`i`で行き来できる）。
     pub fn is_paged(self) -> bool {
+        matches!(self, Format::Pdf | Format::Slides | Format::Html)
+    }
+
+    /// 文字の表示にもページの区切り（ページごとの見出し）があるか。HTMLの文字の表示はソースなので無い。
+    pub fn text_has_pages(self) -> bool {
         matches!(self, Format::Pdf | Format::Slides)
+    }
+
+    /// 見た目を出す前にPDFへ変換する形式なら、その種類。
+    pub fn conversion(self, html_javascript: bool) -> Option<Kind> {
+        match self {
+            Format::Slides => Some(Kind::Slides),
+            Format::Html => Some(Kind::Html {
+                javascript: html_javascript,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -229,6 +252,8 @@ mod tests {
         assert_eq!(d("a.PDF"), Format::Pdf);
         assert_eq!(d("a.PPTX"), Format::Slides);
         assert_eq!(d("a.ppt"), Format::Slides);
+        assert_eq!(d("a.HTML"), Format::Html);
+        assert_eq!(d("a.htm"), Format::Html);
         assert_eq!(d("a.JPG"), Format::Image);
         assert_eq!(d("a.webp"), Format::Image);
         assert_eq!(d("a.SVG"), Format::Image);
@@ -241,6 +266,7 @@ mod tests {
         assert_eq!("TSV".parse::<Format>().unwrap(), Format::Tsv);
         assert_eq!("pdf".parse::<Format>().unwrap(), Format::Pdf);
         assert_eq!("slides".parse::<Format>().unwrap(), Format::Slides);
+        assert_eq!("html".parse::<Format>().unwrap(), Format::Html);
         assert!("xlsx".parse::<Format>().is_err());
     }
 

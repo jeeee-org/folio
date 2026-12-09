@@ -32,6 +32,9 @@ pub struct View {
     /// マークダウンの中の画像のうち、大きさの指定が無いものの最大幅。
     /// `"70%"`（表示欄の幅に対する割合）か`"640px"`（画素）。既定は`"100%"`
     pub image_max_width: String,
+    /// HTMLの見た目を出す時にJavaScriptを動かすか。既定は動かさない
+    /// （開いただけで中のスクリプトが走らないように）
+    pub html_javascript: bool,
 }
 
 impl Default for View {
@@ -40,6 +43,7 @@ impl Default for View {
             max_width: 0,
             margin: 1,
             image_max_width: "100%".into(),
+            html_javascript: false,
         }
     }
 }

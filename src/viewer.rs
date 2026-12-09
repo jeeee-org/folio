@@ -21,11 +21,11 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::clipboard;
 use crate::config::Config;
+use crate::convert;
 use crate::document;
 use crate::format::{self, Format};
 use crate::graphics::{self, Visual};
 use crate::highlight::Highlighter;
-use crate::office;
 use crate::pageview;
 use crate::render::{self, Options, Rendered, Theme};
 use crate::search::{self, Match};
@@ -40,7 +40,7 @@ const TOC_MIN_WIDTH: u16 = 24;
 /// ホイール1回で動かす行数（項目数）。
 pub const WHEEL_STEP: isize = 5;
 
-/// PDF・PowerPoint・画像で`e`を押した時の知らせ。
+/// PDF・PowerPoint・画像で`e`を押した時の知らせ（HTMLはソースを開く）。
 pub const NOT_EDITABLE: &str =
     "PDF・PowerPoint・画像は編集できません（ファイラーのoで外部アプリに開けます）";
 
@@ -113,7 +113,7 @@ pub fn view_in(
     view_in_at(terminal, path, config, format, &mut 0)
 }
 
-/// `view_in`と同じ。PDFとPowerPointは`page`（0始まり）のページから開き、閉じた時のページを`page`に返す。
+/// `view_in`と同じ。PDF・PowerPoint・HTMLは`page`（0始まり）のページから開き、閉じた時のページを`page`に返す。
 pub fn view_in_at(
     terminal: &mut DefaultTerminal,
     path: &Path,
@@ -123,7 +123,9 @@ pub fn view_in_at(
 ) -> Result<()> {
     let result = match format::resolve(path, format) {
         Format::Image => view_image(terminal, path),
-        f @ (Format::Pdf | Format::Slides) => view_pages(terminal, path, f, config, page),
+        f @ (Format::Pdf | Format::Slides | Format::Html) => {
+            view_pages(terminal, path, f, config, page)
+        }
         _ => {
             let source = format::read_source(path, format)?;
             let mut app = App::new(path, &source, config, format)?;
@@ -137,12 +139,20 @@ pub fn view_in_at(
 /// 画像ファイルを見た目で出す。
 fn view_image(terminal: &mut DefaultTerminal, path: &Path) -> Result<()> {
     let mut visual = Visual::open(path, Format::Image)?;
-    pageview::run(terminal, &mut visual, &display_name(path), &mut 0)?;
+    pageview::run(
+        terminal,
+        &mut visual,
+        &display_name(path),
+        &mut 0,
+        false,
+        None,
+    )?;
     Ok(())
 }
 
-/// PDFとPowerPointを、描ける端末では見た目で、描けなければ文字で出す。`i`で行き来し、
-/// ページは引き継ぐ。PowerPointは先にPDFへ変換する。
+/// PDF・PowerPoint・HTMLを、描ける端末では見た目で、描けなければ文字で出す。`i`で行き来し、
+/// ページは引き継ぐ。PowerPointとHTMLは先にPDFへ変換する。HTMLの文字の表示はソースで、
+/// 変換できない時もソースを出す。
 fn view_pages(
     terminal: &mut DefaultTerminal,
     path: &Path,
@@ -150,36 +160,79 @@ fn view_pages(
     config: &Config,
     page: &mut usize,
 ) -> Result<()> {
-    let Some(mut pdf) = pdf_for(terminal, path, format)? else {
-        return Ok(()); // 変換の途中でやめた
-    };
+    let html = format == Format::Html;
+    let mut image_mode = graphics::can_draw();
+    let mut notice = None;
+    // PowerPointは文字もPDFから読むので、描けない端末でも先に変換する
+    let mut pdf = None;
+    if image_mode || !html {
+        match pdf_for(terminal, path, format, config) {
+            Ok(Some(p)) => pdf = Some(p),
+            Ok(None) => return Ok(()), // 変換の途中でやめた
+            Err(err) if html => {
+                image_mode = false;
+                notice = Some(format!("見た目を出せません: {err:#}"));
+            }
+            Err(err) => return Err(err),
+        }
+    }
     let mut visual = None;
     let mut text: Option<App> = None;
-    let mut image_mode = graphics::can_draw();
     if !image_mode {
-        text_app(&mut text, path, format, config)?.jump_page = Some(*page);
+        let app = text_app(&mut text, path, format, config)?;
+        app.message = notice.take();
+        if !html {
+            app.jump_page = Some(*page);
+        }
     }
     loop {
         if image_mode {
             if visual.is_none() {
-                match Visual::open(&pdf, Format::Pdf) {
+                let source = pdf.as_ref().expect("見た目の表示の前に変換してある");
+                match Visual::open(source, Format::Pdf) {
                     Ok(v) => visual = Some(v),
                     Err(err) => {
                         // 見た目を出せなければ文字の表示へ（理由はステータス行に）
                         image_mode = false;
                         let app = text_app(&mut text, path, format, config)?;
                         app.message = Some(format!("見た目を出せません: {err:#}"));
-                        app.jump_page = Some(*page);
+                        if !html {
+                            app.jump_page = Some(*page);
+                        }
                         continue;
                     }
                 }
             }
             let v = visual.as_mut().expect("直前に開いた");
-            match pageview::run(terminal, v, &display_name(path), page)? {
+            match pageview::run(terminal, v, &display_name(path), page, html, notice.take())? {
                 pageview::Exit::Quit => return Ok(()),
                 pageview::Exit::ToText => {
                     image_mode = false;
-                    text_app(&mut text, path, format, config)?.jump_page = Some(*page);
+                    let app = text_app(&mut text, path, format, config)?;
+                    if html {
+                        app.reload(); // 外で書き換えられていれば読み直す
+                    } else {
+                        app.jump_page = Some(*page);
+                    }
+                }
+                pageview::Exit::Edit => {
+                    if let Err(message) = open_editor(terminal, path)? {
+                        notice = Some(message);
+                    }
+                    // 書き換えていれば変換し直す（ページは保つ）
+                    match pdf_for(terminal, path, format, config) {
+                        Ok(Some(now)) if pdf.as_ref() != Some(&now) => {
+                            pdf = Some(now);
+                            visual = None;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            image_mode = false;
+                            let app = text_app(&mut text, path, format, config)?;
+                            app.reload();
+                            app.message = Some(format!("見た目を出せません: {err:#}"));
+                        }
+                    }
                 }
             }
         } else {
@@ -187,24 +240,29 @@ fn view_pages(
             app.quit = false;
             app.run(terminal)?;
             // 文字の表示で上端にあるページ（見出しはページごとに1つ）を引き継ぐ
-            *page = app.current_heading().unwrap_or(0);
+            if !html {
+                *page = app.current_heading().unwrap_or(0);
+            }
             if !app.to_image {
                 return Ok(());
             }
             app.to_image = false;
-            // PowerPointが変わっていたら、変換し直したものを出す
-            match pdf_for(terminal, path, format) {
+            // PowerPoint・HTMLが変わっていたら、変換し直したものを出す
+            match pdf_for(terminal, path, format, config) {
                 Ok(Some(now)) => {
-                    if now != pdf {
-                        pdf = now;
+                    if pdf.as_ref() != Some(&now) {
+                        pdf = Some(now);
                         visual = None;
                     }
                     image_mode = true;
                 }
-                Ok(None) => app.jump_page = Some(*page),
+                Ok(None) if !html => app.jump_page = Some(*page),
+                Ok(None) => {}
                 Err(err) => {
                     app.message = Some(format!("見た目を出せません: {err:#}"));
-                    app.jump_page = Some(*page);
+                    if !html {
+                        app.jump_page = Some(*page);
+                    }
                 }
             }
         }
@@ -212,25 +270,31 @@ fn view_pages(
     }
 }
 
-/// 見た目を出すPDF。PowerPointなら変換し、待つ間は知らせを出す（`q`でやめると`None`）。
-fn pdf_for(terminal: &mut DefaultTerminal, path: &Path, format: Format) -> Result<Option<PathBuf>> {
-    if format != Format::Slides {
+/// 見た目を出すPDF。PowerPoint・HTMLなら変換し、待つ間は知らせを出す（`q`でやめると`None`）。
+fn pdf_for(
+    terminal: &mut DefaultTerminal,
+    path: &Path,
+    format: Format,
+    config: &Config,
+) -> Result<Option<PathBuf>> {
+    let Some(kind) = format.conversion(config.view.html_javascript) else {
         return Ok(Some(path.to_path_buf()));
-    }
-    let pdf = office::pdf_path(path)?;
+    };
+    let pdf = convert::pdf_path(path, kind)?;
     if pdf.exists() {
         return Ok(Some(pdf));
     }
     let started = Instant::now();
-    let job = office::Job::start(path, Duration::ZERO);
+    let job = convert::Job::start(path, kind, Duration::ZERO);
     loop {
         if let Some(done) = job.poll() {
             return done.map(Some).map_err(anyhow::Error::msg);
         }
         terminal.draw(|f| {
             let text = format!(
-                " {}をLibreOfficeで変換しています…（{}秒）  q:やめる",
+                " {}を{}で変換しています…（{}秒）  q:やめる",
                 display_name(path),
+                kind.tool_name(),
                 started.elapsed().as_secs()
             );
             f.render_widget(Paragraph::new(text), f.area());
@@ -246,7 +310,7 @@ fn pdf_for(terminal: &mut DefaultTerminal, path: &Path, format: Format) -> Resul
     }
 }
 
-/// PDF・PowerPointの文字の表示を、初めて要る時に作る。
+/// PDF・PowerPointの文字の表示（HTMLはソース）を、初めて要る時に作る。
 fn text_app<'a>(
     text: &'a mut Option<App>,
     path: &Path,
@@ -685,6 +749,8 @@ impl App {
             "j/k:選ぶ  Enter:飛ぶ  t/Esc:閉じる  q:終了 ".to_string()
         } else if self.search.is_some() {
             "n/N:次/前のヒット  Esc:検索解除  /:再検索  q:終了 ".to_string()
+        } else if self.format == Format::Html {
+            "j/k d/u gg/G:移動  /:検索  i:見た目  e:編集  r:再読込  q:終了 ".to_string()
         } else if self.format.is_paged() {
             "j/k d/u gg/G:移動  ]]/[[:ページ  t:目次  /:検索  i:見た目  r:再読込  q:終了 "
                 .to_string()

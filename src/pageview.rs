@@ -25,6 +25,8 @@ pub enum Exit {
     Quit,
     /// 文字の表示へ切り替える（PDFだけ）
     ToText,
+    /// 元のファイルをエディタで開く（HTMLだけ）
+    Edit,
 }
 
 /// ページの送り・戻し。
@@ -155,16 +157,20 @@ impl WheelGate {
 }
 
 /// 見た目の表示を動かす。`page`は開くページで、閉じた時のページが入って返る。
+/// `editable`なら`e`で`Exit::Edit`を返す（HTML）。`notice`は最初にステータス行へ出す知らせ。
 pub fn run(
     terminal: &mut DefaultTerminal,
     visual: &mut Visual,
     name: &str,
     page: &mut usize,
+    editable: bool,
+    notice: Option<String>,
 ) -> Result<Exit> {
     let can_text = visual.is_pdf();
+    let hint = hint(can_text, editable);
     let mut keys = Keys::default();
     let mut wheel = WheelGate::default();
-    let mut message: Option<String> = None;
+    let mut message: Option<String> = notice;
     *page = (*page).min(visual.page_count().saturating_sub(1));
     let mut dirty = true;
     // 画面に出ているページと、めくった向き
@@ -179,11 +185,11 @@ pub fn run(
                 let keep = shown.filter(|&p| visual.is_ready(p, area.as_size()));
                 let notice = format!("{}ページ目を描いています…", *page + 1);
                 terminal.draw(|f| match keep {
-                    Some(p) => draw(f, visual, name, p, Some(&notice), can_text),
-                    None => draw_status(f, visual, name, *page, Some(&notice), can_text),
+                    Some(p) => draw(f, visual, name, p, Some(&notice), hint),
+                    None => draw_status(f, visual, name, *page, Some(&notice), hint),
                 })?;
             }
-            terminal.draw(|f| draw(f, visual, name, *page, message.as_deref(), can_text))?;
+            terminal.draw(|f| draw(f, visual, name, *page, message.as_deref(), hint))?;
             wheel.settle(Instant::now());
             shown = Some(*page);
             // 読んでいる向きの隣を先に描いておく
@@ -196,6 +202,7 @@ pub fn run(
                 match keys.action(key, can_text) {
                     Some(Ok(m)) => Some(m),
                     Some(Err(exit)) => return Ok(exit),
+                    None if key.code == KeyCode::Char('e') && editable => return Ok(Exit::Edit),
                     None if key.code == KeyCode::Char('e') => {
                         message = Some(crate::viewer::NOT_EDITABLE.to_string());
                         None
@@ -248,6 +255,15 @@ pub fn neighbors(page: usize, back: bool) -> Vec<usize> {
     order.into_iter().flatten().collect()
 }
 
+/// ステータス行の右に出すキーの説明。
+fn hint(can_text: bool, editable: bool) -> &'static str {
+    match (can_text, editable) {
+        (true, true) => "j/k:めくる  gg/G/数字G:ページへ  i:ソース  e:編集  q:終了 ",
+        (true, false) => "j/k:めくる  gg/G/数字G:ページへ  i:文字で読む  q:終了 ",
+        (false, _) => "q:終了 ",
+    }
+}
+
 /// 画面のうち、絵を描く場所（下の1行はステータス行）。
 fn body_area(screen: Rect) -> Rect {
     let [body, _] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(screen);
@@ -260,7 +276,7 @@ fn draw(
     name: &str,
     page: usize,
     message: Option<&str>,
-    can_text: bool,
+    hint: &str,
 ) {
     let body = body_area(frame.area());
     let mut error = None;
@@ -274,7 +290,7 @@ fn draw(
     if let Some(e) = &error {
         frame.render_widget(Paragraph::new(e.as_str()).red(), body);
     }
-    draw_status(frame, visual, name, page, message, can_text);
+    draw_status(frame, visual, name, page, message, hint);
 }
 
 fn draw_status(
@@ -283,7 +299,7 @@ fn draw_status(
     name: &str,
     page: usize,
     message: Option<&str>,
-    can_text: bool,
+    right: &str,
 ) {
     let [_, status] =
         Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
@@ -294,11 +310,6 @@ fn draw_status(
     let left = match message {
         Some(m) => format!(" {m}"),
         None => format!(" {name}  {where_}  {}", graphics::protocol_name()),
-    };
-    let right = if can_text {
-        "j/k:めくる  gg/G/数字G:ページへ  i:文字で読む  q:終了 "
-    } else {
-        "q:終了 "
     };
     let gap = (status.width as usize).saturating_sub(left.width() + right.width());
     let line = Line::from(vec![

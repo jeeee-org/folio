@@ -20,12 +20,12 @@ use ratatui::{DefaultTerminal, Frame};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::Config;
+use crate::convert::{self, Kind};
 use crate::fileops;
 use crate::format::Format;
 use crate::graphics::InlineImages;
 use crate::graphics::Visual;
 use crate::highlight::Highlighter;
-use crate::office;
 use crate::pageview::{Move, WheelGate, moved, neighbors};
 use crate::render::{self, Flow, ImageSlot, Options, Rendered, TableSpan, Theme};
 use crate::search;
@@ -304,7 +304,7 @@ impl VisualPreview {
     }
 }
 
-/// カーソルの下のPowerPointの変換。
+/// カーソルの下のPowerPoint・HTMLの変換。
 struct Slides {
     /// 変換結果の置き場所（元のファイルが変わると変わる）
     pdf: PathBuf,
@@ -312,24 +312,42 @@ struct Slides {
 }
 
 enum SlidesState {
-    Converting(office::Job),
+    Converting(convert::Job),
     Ready,
     Failed(String),
 }
 
 /// 見た目でプレビューするか。画像ファイルはいつも（描けない端末ではブロック文字で近似）、
-/// PDFとPowerPointは画素で描ける端末でだけ（ブロック文字では読めないので文字にする）。大きすぎるものは出さない。
+/// PDF・PowerPoint・HTMLは画素で描ける端末でだけ（ブロック文字では読めないので文字にする）。大きすぎるものは出さない。
 fn wants_visual(path: &Path) -> bool {
     let visual = match crate::format::resolve(path, None) {
         Format::Image => true,
-        Format::Pdf | Format::Slides => crate::graphics::can_draw(),
+        Format::Pdf | Format::Slides | Format::Html => crate::graphics::can_draw(),
         _ => false,
     };
     visual && fs::metadata(path).is_ok_and(|m| m.len() <= PDF_PREVIEW_MAX_BYTES)
 }
 
-fn is_slides(entry: &Entry) -> bool {
-    !entry.is_dir && crate::format::resolve(&entry.path, None) == Format::Slides
+/// プレビューの前にPDFへ変換する項目なら、その種類。HTMLは画素で描ける端末でだけ
+/// （描けなければソースをそのまま出すので変換しない）。
+fn conversion(entry: &Entry, config: &Config) -> Option<Kind> {
+    if entry.is_dir {
+        return None;
+    }
+    let format = crate::format::resolve(&entry.path, None);
+    if format == Format::Html && !crate::graphics::can_draw() {
+        return None;
+    }
+    format.conversion(config.view.html_javascript)
+}
+
+/// 変換の用意の結果。
+enum Prepared {
+    Ready,
+    /// まだ出せない（欄に出す知らせ）
+    Wait(String),
+    /// 変換できなかった（理由）
+    Failed(String),
 }
 
 /// 右ペインの状態。カーソルの項目が変わった時だけ作り直す。
@@ -1084,10 +1102,23 @@ impl<'c> Browser<'c> {
             ..area
         };
         self.preview_inner = inner;
-        // PowerPointは変換が済んでから、出来たPDFを出す
-        let slides = self.current().filter(|e| is_slides(e)).cloned();
-        if let Some(entry) = &slides {
-            if let Some(notice) = self.prepare_slides(&entry.path) {
+        // PowerPoint・HTMLは変換が済んでから、出来たPDFを出す
+        let converted = self
+            .current()
+            .and_then(|e| Some((e.path.clone(), conversion(e, self.config)?)));
+        // HTMLを変換できなかった時は、ソースを出す
+        let mut source_only = false;
+        if let Some((path, kind)) = &converted {
+            let notice = match self.prepare_slides(path, *kind) {
+                Prepared::Ready => None,
+                Prepared::Wait(notice) => Some(notice),
+                Prepared::Failed(_) if matches!(kind, Kind::Html { .. }) => {
+                    source_only = true;
+                    None
+                }
+                Prepared::Failed(e) => Some(format!("プレビューなし（{e}）")),
+            };
+            if let Some(notice) = notice {
                 self.preview = None;
                 let line = Line::from(notice).dim();
                 frame.render_widget(Paragraph::new(line), inner);
@@ -1098,6 +1129,7 @@ impl<'c> Browser<'c> {
         }
         if let Some(entry) = self.current().cloned()
             && !entry.is_dir
+            && !source_only
             && wants_visual(&entry.path)
         {
             self.preview = None;
@@ -1147,13 +1179,13 @@ impl<'c> Browser<'c> {
         }
     }
 
-    /// PowerPointの変換結果を用意する。まだ出せない時は、欄に出す知らせを返す。
-    fn prepare_slides(&mut self, path: &Path) -> Option<String> {
-        let pdf = match office::pdf_path(path) {
+    /// PowerPoint・HTMLの変換結果を用意する。
+    fn prepare_slides(&mut self, path: &Path, kind: Kind) -> Prepared {
+        let pdf = match convert::pdf_path(path, kind) {
             Ok(p) => p,
             Err(e) => {
                 self.slides = None;
-                return Some(format!("プレビューなし（{e:#}）"));
+                return Prepared::Failed(format!("{e:#}"));
             }
         };
         if self.slides.as_ref().is_none_or(|s| s.pdf != pdf) {
@@ -1167,20 +1199,24 @@ impl<'c> Browser<'c> {
                     human_size(PDF_PREVIEW_MAX_BYTES)
                 ))
             } else {
-                SlidesState::Converting(office::Job::start(path, CONVERT_DELAY))
+                SlidesState::Converting(convert::Job::start(path, kind, CONVERT_DELAY))
             };
             self.preview = None;
             self.slides = Some(Slides { pdf, state });
         }
-        let slides = self.slides.as_mut()?;
+        let Some(slides) = self.slides.as_mut() else {
+            return Prepared::Ready;
+        };
         // 全画面で開いた時に変換が済んでいることもある
         if !matches!(slides.state, SlidesState::Ready) && slides.pdf.exists() {
             slides.state = SlidesState::Ready;
         }
         match &slides.state {
-            SlidesState::Ready => None,
-            SlidesState::Converting(_) => Some("LibreOfficeで変換しています…".to_string()),
-            SlidesState::Failed(e) => Some(format!("プレビューなし（{e}）")),
+            SlidesState::Ready => Prepared::Ready,
+            SlidesState::Converting(_) => {
+                Prepared::Wait(format!("{}で変換しています…", kind.tool_name()))
+            }
+            SlidesState::Failed(e) => Prepared::Failed(e.clone()),
         }
     }
 
@@ -1212,10 +1248,15 @@ impl<'c> Browser<'c> {
         true
     }
 
-    /// プレビューで実際に読むファイル（PowerPointなら変換したPDF）。
+    /// プレビューで実際に読むファイル（PowerPointなら変換したPDF、HTMLは変換できていればそのPDF。
+    /// できなければソースを読む）。
     fn preview_source(&self, path: &Path) -> PathBuf {
+        let format = crate::format::resolve(path, None);
         match &self.slides {
-            Some(s) if crate::format::resolve(path, None) == Format::Slides => s.pdf.clone(),
+            Some(s) if format == Format::Slides => s.pdf.clone(),
+            Some(s) if format == Format::Html && matches!(s.state, SlidesState::Ready) => {
+                s.pdf.clone()
+            }
             _ => path.to_path_buf(),
         }
     }
